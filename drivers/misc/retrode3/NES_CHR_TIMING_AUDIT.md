@@ -76,3 +76,33 @@ Target: Retrode 2.9.5 X1600, lx16+retrode3.dtsi.
   logical register addresses, not electrical dispatch or timing.
 - Fault-injection acceptance: unreadable userspace byte returns EFAULT
   without an active write strobe, for ordinary, short and CHR paths.
+
+## Follow-up: MMC3 outer-register timing dispatch
+
+The existing userspace outer_mmc3_write policy emits the following
+physical registers, not necessarily the literal upstream addresses:
+
+- MRCM 196.1/196.2: $8000 command, $8002/$8004 data.
+- 12: $4132; 116: $4100.
+- FK23C 176: $5FF0-$5FF3.
+- 49, 126, 315, 422, 534: $6800, with $6803 initialization for
+  126/422/534. GN45 366: $6800/$6810/$6820/$6830.
+- Remaining reviewed outer MMC3 ports are already in the tight
+  allowlist ($5000-$5003, $6000-$6003, $8000/$8001/$A001).
+
+Previously those 13 additional addresses always used legacy GPIO
+timing even though the following inner register write used short M2.
+Qualify only the exact existing addresses for the experimental native
+timing path; no new write mode, no address or value permission, no
+change to HAL SRAM protection. The kernel cannot identify the mapper,
+so other authorized mode-10 writes to those addresses also change
+timing on this test branch. Verify them before promoting. Do not
+infer a hardware failure from dispatch alone.
+
+Acceptance: compare CPU R/W, M2 and ROMSEL at each outer port and the
+following inner write. For all ports below $8000 ROMSEL must remain
+inactive. MRCM aliases must use the same waveform as $8001. Confirm
+no loss of latch state at syscall boundaries and full ROM CRCs on
+available MMC3/outer-MMC3 boards. Include non-MMC3 regressions at
+overlapping ports. No new RAM writes; do not test with valuable
+unbacked saves. Native build, waveform and CRC tests pending.

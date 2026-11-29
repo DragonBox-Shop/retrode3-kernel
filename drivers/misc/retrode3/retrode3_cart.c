@@ -1151,9 +1151,19 @@ static bool retrode3_nes_tight_write_allowed(struct retrode3_slot *slot,
 	 */
 	if (mode == NES_REG && addr != 0xe000u && addr != 0xf800u)
 		return false;
-	if (mode == NES_PRG && addr != 0x8000u && addr != 0x8001u && addr != 0xa001u &&
+	/* Reviewed MMC3 outer-bank ports and MRCM's rewired data
+	 * register. Select timing only; the HAL still checks the board,
+	 * phase, physical address and bank value. Do not blanket-enable
+	 * the whole expansion or WRAM address space for this experiment.
+	 */
+	if (mode == NES_PRG && addr != 0x8000u && addr != 0x8001u &&
+	    addr != 0x8002u && addr != 0x8004u && addr != 0xa001u &&
+	    addr != 0x4100u && addr != 0x4132u &&
 	    !(addr >= 0x5000u && addr <= 0x5003u) &&
+	    !(addr >= 0x5ff0u && addr <= 0x5ff3u) &&
 	    !(addr >= 0x6000u && addr <= 0x6003u) &&
+	    addr != 0x6800u && addr != 0x6803u &&
+	    addr != 0x6810u && addr != 0x6820u && addr != 0x6830u &&
 	    !(addr >= 0x7000u && addr <= 0x7003u) &&
 	    addr != 0x5100u && addr != 0x5101u &&
 	    addr != 0x5114u && addr != 0x5115u &&
