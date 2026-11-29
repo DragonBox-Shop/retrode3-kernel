@@ -139,3 +139,32 @@ and 250 ns nominal half-period are not AVR instruction timing.
 No claim of a matched physical waveform. Validate both normal
 and error exits with a logic analyzer. Kernel develop is the user
 requested test branch; master remains unchanged.
+
+## Follow-up: plain transfer boundaries and presence
+
+DTS rev 2.9.5 has separate PB24 NES CE and PC26 M2. select_slot()
+toggles CE each syscall, not M2 directly. The PCB/plugin electrical
+effect of CE and other shared pins during deselection is not proven.
+Do not hold the slot lock across userspace calls: other slot and
+controller operations use the common bus.
+
+Plain NES PRG/CHR reads previously returned with the last ROMSEL
+state unchanged. Establish read idle before deselection: release
+PPU strobes and CPU R/W, deassert ROMSEL at the existing address,
+data input, M2 high. Apply on successful read and error; plain
+write error uses same helper. No extra deliberate M2 edge and
+no relocation to address zero on every read. This adds per-call
+GPIO overhead and may affect address/ROMSEL-sensitive boards:
+verify CRC and throughput. Preserve existing successful write
+and explicit pulse/reset sequencing.
+
+Every scoped NES read/write and reset now checks physical detect
+and the open handle's detect epoch. A changed epoch or absent
+cartridge returns ENODEV, including after an otherwise successful
+transfer. Existing detector polls at 50 ms; it cannot detect every
+brief removal/reinsert or prevent a transfer already in progress.
+An initial delayed poll can invalidate an early open safely.
+Userland must close/reopen after removal. No change to other slots.
+No real-time hotplug guarantee. Native build and hardware tests
+pending; verify removal, reinsert, regular CRC, USB/controller load
+and probe/dump throughput. Master unchanged.

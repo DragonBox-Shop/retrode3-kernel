@@ -171,6 +171,56 @@ static inline int retrode3_nes_bulk_address(struct retrode3_slot *slot, u32 addr
 
 #define set_address(addr) if ((err = _set_address(mode, slot, (addr))) < 0) goto failed
 
+/* Plain NES transfer boundary. Use the same physical idle on both
+ * legacy and qualified bulk-address paths. No intentional M2 pulse.
+ * Call with the slot selected, before releasing the select lock.
+ */
+static int retrode3_nes_plain_idle(struct retrode3_slot *slot, bool bulk)
+{
+	struct retrode3_bus *bus = slot->bus;
+	unsigned int i;
+	int err = 0, ret;
+
+#define R3_NES_IDLE(op) do { ret = (op); if (!err && ret) err = ret; } while (0)
+	R3_NES_IDLE(retrode3_nes_chr_idle(slot));
+	R3_NES_IDLE(gpiod_set_value(bus->we->desc[0], 0));
+	romsel = BIT(15);
+	/* Keep the current address, only deselect the CPU ROM. This avoids
+	 * introducing an unnecessary address-latch event at block ends.
+	 */
+	if (bulk)
+		R3_NES_IDLE(retrode3_nes_bulk_address(slot, bus->current_addr));
+	else
+		R3_NES_IDLE(_set_address(NES_PRG, slot, bus->current_addr & 0x7fffu));
+	for (i = 0; i < bus->datas->ndescs; i++)
+		R3_NES_IDLE(gpiod_direction_input(bus->datas->desc[i]));
+	if (!err)
+		R3_NES_IDLE(gpiod_set_value(bus->phi2, 0));
+	if (err) {
+		bus->rom_addr_cache_dirty = true;
+		gpiod_set_value(bus->phi2, 1);
+	}
+#undef R3_NES_IDLE
+	return err;
+}
+
+static bool retrode3_is_nes_slot(struct retrode3_slot *slot)
+{
+	return of_device_is_compatible(slot->dev.of_node,
+				      "openpandora,retrode3-slot-nes");
+}
+
+static int retrode3_nes_check_present(struct retrode3_file_context *ctx)
+{
+	int present = gpiod_get_value(ctx->slot->cd);
+
+	if (present < 0)
+		return present;
+	if (!present || ctx->nes_cd_epoch != atomic_read(&ctx->slot->cd_epoch))
+		return -ENODEV;
+	return 0;
+}
+
 /*
  * Cartridge LED: steady when present, with brief inverted I/O pulses.
  * The LED core handles the blink; no GPIO/I2C calls in the byte loop.
@@ -555,6 +605,8 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		 (mode == NES_CHR && addr < 0x2000u &&
 		  count <= 0x2000u - addr));
 	bool oe_held = false;
+	bool plain_nes = retrode3_is_nes_slot(slot) &&
+		(mode == NES_PRG || mode == NES_CHR);
 
 	ssize_t read;
 	/* Small common buffer: avoid a 1 KiB stack frame and per-byte user copies. */
@@ -581,6 +633,8 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		return retrode3_nes_pulse_read(slot, buf, count, ppos, mode, addr);
 	if (mode == NES_ADDR_STROBE || mode == NES_REG)
 		return -EOPNOTSUPP;
+	if (plain_nes && !count)
+		return 0;
 
 	/*
 	 * Keep adapter access read-only, allowlisted by physical slot, and
@@ -974,6 +1028,13 @@ static unsigned char read_prg_byte(unsigned int address) {
 		}
 	}
 
+	if (plain_nes) {
+		err = retrode3_nes_plain_idle(slot, fast_nes);
+		if (err) {
+			select_slot(slot->bus, NULL);
+			return err;
+		}
+	}
 	if (bridge_md_ce) {
 		int restore;
 
@@ -992,8 +1053,8 @@ static unsigned char read_prg_byte(unsigned int address) {
 	return read;
 
 failed:
-	if (mode == NES_CHR)
-		retrode3_nes_chr_idle(slot);
+	if (plain_nes)
+		retrode3_nes_plain_idle(slot, fast_nes);
 	if (hold_oe)
 		set_bus_bit(slot->bus->oe, 1);
 	if (bridge_md_ce) {
@@ -1007,7 +1068,7 @@ failed:
 	}
 	select_slot(slot->bus, NULL);
 
-	return read ? read : err;
+	return plain_nes ? err : (read ? read : err);
 }
 
 /*
@@ -1441,6 +1502,8 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	unsigned long copied;
 	int err;
 	bool tight_nes = retrode3_nes_tight_write_allowed(slot, mode, addr, count);
+	bool plain_nes = retrode3_is_nes_slot(slot) &&
+		(mode == NES_PRG || mode == NES_CHR);
 
 // dev_info(&slot->dev, "%s: ppos=%08llx (fram=%d mode=%d addr=%x) count=%ld\n", __func__, *ppos, slot->fram_mode, mode, addr, count);
 
@@ -1498,6 +1561,8 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	/* Adapter lane modes must never perform a write cycle. */
 	if (retrode3_adapter_mode_is_read(mode))
 		return -EOPNOTSUPP;
+	if (plain_nes && !count)
+		return 0;
 
 	if ((slot->bus_width != 16 || !slot->fram_mode) && mode != MD_ENSRAM)
 		select_slot(slot->bus, slot);	// activate cart enable
@@ -1837,10 +1902,8 @@ static void write_wram_byte(unsigned int address, uint8_t data) {  // Mapper 5 (
 
 	return written;
 failed:
-	if (mode == NES_CHR) {
-		retrode3_nes_chr_idle(slot);
-		end_drive_word(slot->bus);
-	}
+	if (plain_nes)
+		retrode3_nes_plain_idle(slot, false);
 	select_slot(slot->bus, NULL);
 
 	return err;
@@ -1922,6 +1985,7 @@ static int retrode3_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	}
 	ctx->slot = slot;
+	ctx->nes_cd_epoch = atomic_read(&slot->cd_epoch);
 	ctx->gbx_profile = gbx_md_test && retrode3_gbx_md_slot(slot);
 	if (ctx->gbx_profile)
 		gbx_profile_users++;
@@ -1963,7 +2027,18 @@ static ssize_t retrode3_scoped_read(struct file *file, char __user *buf,
 	if (mutex_is_locked(&((struct retrode3_file_context *)file->private_data)->slot->bus->select_lock))
 		ret = -EBUSY;
 	else
-		ret = retrode3_read(file, buf, count, ppos);
+	{
+		struct retrode3_file_context *ctx = file->private_data;
+		bool nes = retrode3_is_nes_slot(ctx->slot);
+		int present = nes ? retrode3_nes_check_present(ctx) : 0;
+
+		ret = present ? present : retrode3_read(file, buf, count, ppos);
+		if (nes && ret >= 0) {
+			present = retrode3_nes_check_present(ctx);
+			if (present)
+				ret = present;
+		}
+	}
 	mutex_unlock(&gbx_profile_lock);
 	return ret;
 }
@@ -1980,7 +2055,18 @@ static ssize_t retrode3_scoped_write(struct file *file, const char __user *buf,
 	if (mutex_is_locked(&((struct retrode3_file_context *)file->private_data)->slot->bus->select_lock))
 		ret = -EBUSY;
 	else
-		ret = retrode3_write(file, buf, count, ppos);
+	{
+		struct retrode3_file_context *ctx = file->private_data;
+		bool nes = retrode3_is_nes_slot(ctx->slot);
+		int present = nes ? retrode3_nes_check_present(ctx) : 0;
+
+		ret = present ? present : retrode3_write(file, buf, count, ppos);
+		if (nes && ret >= 0) {
+			present = retrode3_nes_check_present(ctx);
+			if (present)
+				ret = present;
+		}
+	}
 	mutex_unlock(&gbx_profile_lock);
 	return ret;
 }
@@ -2057,8 +2143,16 @@ static long retrode3_scoped_ioctl(struct file *file, unsigned int cmd,
 	mutex_lock(&gbx_profile_lock);
 	if (gbx_md_test || mutex_is_locked(&ctx->slot->bus->select_lock))
 		ret = -EBUSY;
-	else if (cmd == RETRODE3_NES_IOC_SOFT_RESET)
-		ret = retrode3_nes_soft_reset(file, arg);
+	else if (cmd == RETRODE3_NES_IOC_SOFT_RESET) {
+		struct retrode3_file_context *ctx = file->private_data;
+
+		ret = retrode3_is_nes_slot(ctx->slot) ?
+			retrode3_nes_check_present(ctx) : -EOPNOTSUPP;
+		if (!ret)
+			ret = retrode3_nes_soft_reset(file, arg);
+		if (!ret)
+			ret = retrode3_nes_check_present(ctx);
+	}
 	else
 		ret = retrode3_flash_ioctl(file, cmd, arg);
 	mutex_unlock(&gbx_profile_lock);
