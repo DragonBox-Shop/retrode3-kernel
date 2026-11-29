@@ -126,11 +126,19 @@ static uint16_t romsel;
 #define PRG_READ (gpiod_set_value(slot->bus->we->desc[0], 0))	// /WE0 = inactive
 #define PRG_WRITE (gpiod_set_value(slot->bus->we->desc[0], 1))	// /WE0 = active
 // CHR = PPU = D8..D15 / PPU_R/W = WE8
-// for OE/RD this is the pin level although we have "active low" in the device tree - reason unknown
-#define CHR_READ_HI (gpiod_set_value(slot->bus->oe, 1), gpiod_set_value(slot->bus->we->desc[1], 0))	// RD = inactive, WE8 = inactive
-#define CHR_READ_LOW (gpiod_set_value(slot->bus->oe, 0), gpiod_set_value(slot->bus->we->desc[1], 0))	// RD = active, WE8 = inactive
-#define CHR_WRITE_HI (gpiod_set_value(slot->bus->oe, 1), gpiod_set_value(slot->bus->we->desc[1], 0))	// RD = inactive, WE8 = inactive
-#define CHR_WRITE_LOW (gpiod_set_value(slot->bus->oe, 1), gpiod_set_value(slot->bus->we->desc[1], 1))	// RD = inactive, WE8 = active
+/* /RD and /WR are physically active low. The DT GPIO descriptors
+ * are active-low, but set_bus_bit() bypasses gpiolib inversion.
+ * Always use a physical /RD level and a logical /WR assertion.
+ * Release both strobes even if the first GPIO operation fails.
+ */
+static int retrode3_nes_chr_idle(struct retrode3_slot *slot)
+{
+	int err, ret;
+
+	err = set_bus_bit(slot->bus->oe, 1);
+	ret = gpiod_set_value(slot->bus->we->desc[1], 0);
+	return err ? err : ret;
+}
 
 #define MODE_READ (end_drive_word(slot->bus))			// D0..D15 = input
 #define MODE_WRITE						// done automatically by set_half
@@ -546,8 +554,7 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 	    !is_snes && !(is_md && retrode3_adapter_mode_is_read(mode)))
 		return -EOPNOTSUPP;
 	if (mode == NES_PRG_PULSE || mode == NES_CHR_PULSE ||
-	    (mode == NES_CHR_M2 && count <= 512 &&
-	     retrode3_nes_pulse_allowed(slot)))
+	    mode == NES_CHR_M2)
 		return retrode3_nes_pulse_read(slot, buf, count, ppos, mode, addr);
 	if (mode == NES_ADDR_STROBE || mode == NES_REG)
 		return -EOPNOTSUPP;
@@ -856,52 +863,51 @@ static unsigned char read_prg_byte(unsigned int address) {
 						_delay_us(1);
 						byte = err = PINK_PRG;	// NES CPU bus = D0..D7
 						break;
-					case NES_CHR:		// OSCR does not clock PHI2...
-					case NES_CHR_M2:
-/*
-static unsigned char read_chr_byte(unsigned int address) {
-  MODE_READ;
-  PHI2_HI;
-  ROMSEL_HI;
-  set_address(address);
-  CHR_READ_LOW;
-  _delay_us(1);
-  uint8_t result = PINK;
-  CHR_READ_HI;
-  return result;
-}
-*/
+					case NES_CHR: {
+						int sample, ret;
+
+						/* Ordinary upstream CHR reads do not clock M2.
+						 * Explicit NES_CHR_M2 / CHR_PULSE are separate.
+						 * Both strobes inactive before address changes.
+						 */
+						err = retrode3_nes_chr_idle(slot);
+						if (err)
+							goto failed;
+						if (!fast_nes)
+							MODE_READ;
+						err = PRG_READ;
+						if (err)
+							goto failed;
+						err = PHI2_HI;
+						if (err)
+							goto failed;
+						romsel = BIT(15);
 						if (fast_nes) {
-							/* Preserve the legacy CHR M2 and OE
-							 * transitions; only address, direction
-							 * setup and settling implementation change.
-							 */
-							PHI2_LOW;
-							PHI2_HI;
-							romsel = BIT(15);
 							err = retrode3_nes_bulk_address(slot,
-									slot->bus->current_addr);
+								slot->bus->current_addr);
+							if (!err)
+								err = retrode3_nes_bulk_address(slot, addr);
 							if (err)
 								goto failed;
-							err = retrode3_nes_bulk_address(slot, addr);
-							if (err)
-								goto failed;
-							CHR_READ_LOW;
-							udelay(1);
-							byte = err = PINK_CHR;
-							CHR_READ_HI;
-							break;
+						} else {
+							set_address(slot->bus->current_addr);
+							set_address(addr);
 						}
-						PHI2_LOW;		// CPU_M2 = L
-						MODE_READ;
-						PHI2_HI;
-						ROMSEL_HI;
-						set_address(addr);
-						CHR_READ_LOW;
-						_delay_us(1);
-						byte = err = PINK_CHR;	// NES PPU bus = D8..D15
-						CHR_READ_HI;
+						err = set_bus_bit(slot->bus->oe, 0);
+						if (err)
+							goto failed;
+						udelay(1);
+						/* get_half does not toggle the shared /RD. */
+						sample = get_half(slot->bus, 0);
+						ret = retrode3_nes_chr_idle(slot);
+						if (sample < 0 || ret) {
+							err = sample < 0 ? sample : ret;
+							goto failed;
+						}
+						byte = sample;
+						err = 0;
 						break;
+					}
 					case NES_MMC5_SRAM:
 					case NES_REG:		// hier evtl. A15 = 1?
 					case NES_RAM:
@@ -963,6 +969,8 @@ static unsigned char read_chr_byte(unsigned int address) {
 	return read;
 
 failed:
+	if (mode == NES_CHR)
+		retrode3_nes_chr_idle(slot);
 	if (hold_oe)
 		set_bus_bit(slot->bus->oe, 1);
 	if (bridge_md_ce) {
@@ -1446,7 +1454,7 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	/* Dedicated pulse operations are bounded before selecting hardware. */
 	if (mode == NES_PRG_PULSE || mode == NES_ADDR_STROBE)
 		return retrode3_nes_pulse_write(slot, buf, count, ppos, mode, addr);
-	if (mode == NES_CHR_PULSE)
+	if (mode == NES_CHR_PULSE || mode == NES_CHR_M2)
 		return -EOPNOTSUPP;
 	/* Adapter lane modes must never perform a write cycle. */
 	if (retrode3_adapter_mode_is_read(mode))
@@ -1623,55 +1631,50 @@ static void write_prg_byte(unsigned int address, uint8_t data) {
 				PHI2_HI;		// this clocks a dummy read to prepare the mapper
 				//  _delay_us(1);
 				break;
-			case NES_CHR:
-			case NES_CHR_M2:	// FIXME: what is the difference? Clocking M2 = CE-NES
-/*
-static void write_chr_byte(unsigned int address, uint8_t data) {
-  PHI2_LOW;
-  ROMSEL_HI;
-  MODE_WRITE;
-  PORTK = data;
-  set_address(address);  // PHI2 low, ROMSEL always HIGH
-  _delay_us(1);
+			case NES_CHR: {
+				unsigned int d;
 
-  CHR_WRITE_LOW;
-
-  _delay_us(1);  // WRITING
-
-  CHR_WRITE_HI;
-
-  _delay_us(1);
-
-  MODE_READ;
-  set_address(0);
-  PHI2_HI;
-
-  //_delay_us(1);
-}
-
-*/
-				dev_info(&slot->dev, "%s: write NES PPU/CHR %08x %02x\n", __func__, addr, byte);
-				PHI2_LOW;
+				if (copied) {
+					err = -EFAULT;
+					goto failed;
+				}
+				/* Never drive the PPU data lane while /RD is active.
+				 * Preserve the upstream M2-low write sequence and
+				 * keep /RD inactive for the entire write.
+				 */
+				err = retrode3_nes_chr_idle(slot);
+				if (err)
+					goto failed;
+				err = PRG_READ;
+				if (err)
+					goto failed;
+				err = PHI2_LOW;
+				if (err)
+					goto failed;
 				ROMSEL_HI;
-				MODE_WRITE;
-				PORTK_CHR(byte);
- 				set_address(addr);
-				_delay_us(1);
-
-				CHR_WRITE_LOW;
-
-				_delay_us(1);  // WRITING
-
-				CHR_WRITE_HI;
-
-				_delay_us(1);
-
+				for (d = 8; d < 16; d++) {
+					err = gpiod_direction_output(slot->bus->datas->desc[d],
+						(byte >> (d - 8)) & 1);
+					if (err)
+						goto failed;
+				}
+				set_address(addr);
+				udelay(1);
+				err = gpiod_set_value(slot->bus->we->desc[1], 1);
+				if (err)
+					goto failed;
+				udelay(1);
+				err = retrode3_nes_chr_idle(slot);
+				if (err)
+					goto failed;
+				udelay(1);
 				MODE_READ;
 				set_address(0);
-				PHI2_HI;
-
-				//_delay_us(1);
+				err = PHI2_HI;
+				if (err)
+					goto failed;
 				break;
+			}
 			case NES_RAM:
 /*
 static void write_ram_byte(unsigned int address, uint8_t data) {  // Mapper 19 (Namco 106/163) WRITE RAM SAFE ($E000-$FFFF)
@@ -1795,6 +1798,10 @@ static void write_wram_byte(unsigned int address, uint8_t data) {  // Mapper 5 (
 
 	return written;
 failed:
+	if (mode == NES_CHR) {
+		retrode3_nes_chr_idle(slot);
+		end_drive_word(slot->bus);
+	}
 	select_slot(slot->bus, NULL);
 
 	return err;
