@@ -106,3 +106,36 @@ no loss of latch state at syscall boundaries and full ROM CRCs on
 available MMC3/outer-MMC3 boards. Include non-MMC3 regressions at
 overlapping ports. No new RAM writes; do not test with valuable
 unbacked saves. Native build, waveform and CRC tests pending.
+
+## Follow-up: explicit M2 trains and reset cleanup
+
+Pinned OSCR write_prg_pulsem2 finishes both eight-cycle trains with
+M2 high, releases ROMSEL, lowers M2, changes CPU R/W to read, raises
+M2, then returns to address zero via another low/high cycle.
+The old Linux path lowered M2 before releasing ROMSEL. Match the
+upstream order on successful mode-17 writes only; retain M2-first
+termination on failed transfers. Mode 19 has no intentional M2 pulse.
+
+Pulse-idle cleanup now releases PPU /RD, /WR and CPU R/W before
+changing address, including after a failed sample. If cleanup fails,
+attempt to leave M2 low and mark the address cache dirty. Check WE
+descriptors and active-low flags before entering the native path.
+
+Logical waveform inventory (rising edges, excluding entry/exit
+selection and idle establishment):
+- PRG pulse read: two preparatory low/high cycles + eight sample cycles.
+- CHR pulse read: two preparatory + eight sample + one release cycle.
+- CHR_M2: one low/high per byte before address and /RD.
+- PRG pulse write: three preparatory + two groups of eight + two
+  cleanup cycles; ROMSEL deassertion precedes first cleanup falling edge.
+- Address strobe: zero intentional M2 transitions during write body.
+- Reset: 100 ms minimum low interval, then high, 1-2 ms recovery.
+  Existing reset ioctl checks the card-detect epoch.
+
+These are source-level counts, not measured physical signals. CE
+select/deselect is a separate shared-bus operation, and its effect
+on the cartridge-side M2 remains unverified. GPIO direction setup
+and 250 ns nominal half-period are not AVR instruction timing.
+No claim of a matched physical waveform. Validate both normal
+and error exits with a logic analyzer. Kernel develop is the user
+requested test branch; master remains unchanged.

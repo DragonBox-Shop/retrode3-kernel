@@ -228,9 +228,14 @@ static bool retrode3_nes_pulse_allowed(struct retrode3_slot *slot)
 	    IS_ERR_OR_NULL(bus->phi2) || gpiod_cansleep(bus->phi2) ||
 	    !gpiod_is_active_low(bus->phi2) ||
 	    IS_ERR_OR_NULL(bus->oe) || gpiod_cansleep(bus->oe) ||
-	    !bus->we || bus->we->ndescs != 2 || bus->datas->ndescs != 16 ||
+	    !bus->we || bus->we->ndescs != 2 || !bus->datas ||
+	    bus->datas->ndescs != 16 ||
+	    IS_ERR_OR_NULL(bus->we->desc[0]) ||
+	    IS_ERR_OR_NULL(bus->we->desc[1]) ||
 	    gpiod_cansleep(bus->we->desc[0]) ||
-	    gpiod_cansleep(bus->we->desc[1]))
+	    gpiod_cansleep(bus->we->desc[1]) ||
+	    !gpiod_is_active_low(bus->we->desc[0]) ||
+	    !gpiod_is_active_low(bus->we->desc[1]))
 		return false;
 	ga = bus->addrs->desc[15]->gdev->chip;
 	gc = bus->phi2->gdev->chip;
@@ -273,15 +278,26 @@ static int retrode3_nes_pulse_idle(struct retrode3_slot *slot)
 	unsigned int d;
 
 #define R3_PULSE_IDLE(op) do { ret = (op); if (!err && ret) err = ret; } while (0)
-	romsel = BIT(15);
-	R3_PULSE_IDLE(retrode3_nes_bulk_address(slot, 0));
+	/* Release the PPU strobes and CPU write before changing the
+	 * shared address. Otherwise cleanup of a failed CHR sample can
+	 * create a new latch event with /RD still asserted.
+	 */
 	R3_PULSE_IDLE(set_bus_bit(bus->oe, 1));
 	R3_PULSE_IDLE(gpiod_set_value(bus->we->desc[1], 0));
 	R3_PULSE_IDLE(gpiod_set_value(bus->we->desc[0], 0));
+	romsel = BIT(15);
+	R3_PULSE_IDLE(retrode3_nes_bulk_address(slot, 0));
 	for (d = 0; d < bus->datas->ndescs; d++)
 		R3_PULSE_IDLE(gpiod_direction_input(bus->datas->desc[d]));
 	if (!err)
 		R3_PULSE_IDLE(retrode3_nes_pulse_m2(bus, true));
+	if (err) {
+		/* Do not leave a failed address/direction transition
+		 * with M2 high. Preserve the first error.
+		 */
+		retrode3_nes_pulse_m2(bus, false);
+		bus->rom_addr_cache_dirty = true;
+	}
 #undef R3_PULSE_IDLE
 	return err;
 }
@@ -461,13 +477,20 @@ static ssize_t retrode3_nes_pulse_write(struct retrode3_slot *slot,
 	/* Upstream leaves ROMSEL selected during BOTH groups of eight. */
 	if (!err && !strobe)
 		err = retrode3_nes_pulse_train(bus);
+	/* Unlike ordinary CPU writes, upstream write_prg_pulsem2
+	 * releases ROMSEL at the end of the second train while M2
+	 * is still high, and only then lowers M2 and releases R/W.
+	 * On a failed train, lower M2 first to terminate the cycle.
+	 */
+	if (!strobe && err)
+		retrode3_nes_pulse_m2(bus, false);
+	romsel = BIT(15);
+	ret = retrode3_nes_bulk_address(slot, addr);
+	if (!err) err = ret;
 	if (!strobe) {
 		ret = retrode3_nes_pulse_m2(bus, false);
 		if (!err) err = ret;
 	}
-	romsel = BIT(15);
-	ret = retrode3_nes_bulk_address(slot, addr);
-	if (!err) err = ret;
 	ret = gpiod_set_value(bus->we->desc[0], 0);
 	if (!err) err = ret;
 	if (!err && !strobe) {
