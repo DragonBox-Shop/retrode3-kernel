@@ -1122,8 +1122,10 @@ restore:
  * No scheduler sleep between M2 falling and ROMSEL rising.
  *
  * Only single-byte NES_PRG writes at the register addresses needed by
- * MMC3/SMD133 use this path. No new writable address or write mode is
- * introduced. Keep other addresses, SRAM modes and other hardware legacy.
+ * MMC3/SMD133 (including the submapper-2 $7000-$7003 window) and
+ * the reviewed MMC5 registers use this path. No new writable address
+ * or write mode is introduced; board-specific permissions remain in
+ * the userspace HAL. Keep other addresses and SRAM modes legacy.
  */
 static bool retrode3_nes_tight_write_allowed(struct retrode3_slot *slot,
 					     u32 mode, u32 addr, size_t count)
@@ -1132,7 +1134,10 @@ static bool retrode3_nes_tight_write_allowed(struct retrode3_slot *slot,
 	struct gpio_chip *gc, *ga;
 
 	if ((mode != NES_PRG && mode != NES_REG) || count != 1 ||
-	    slot->bus_width != 8 ||
+	    slot->bus_width != 8 || slot->fram_mode ||
+	    !bus->we || bus->we->ndescs != 2 ||
+	    IS_ERR_OR_NULL(bus->we->desc[0]) ||
+	    IS_ERR_OR_NULL(bus->we->desc[1]) ||
 	    !of_device_is_compatible(slot->dev.of_node,
 				     "openpandora,retrode3-slot-nes") ||
 	    !bus->rom_addr_bulk_available || !bus->rom_read_bank_map ||
@@ -1149,6 +1154,7 @@ static bool retrode3_nes_tight_write_allowed(struct retrode3_slot *slot,
 	if (mode == NES_PRG && addr != 0x8000u && addr != 0x8001u && addr != 0xa001u &&
 	    !(addr >= 0x5000u && addr <= 0x5003u) &&
 	    !(addr >= 0x6000u && addr <= 0x6003u) &&
+	    !(addr >= 0x7000u && addr <= 0x7003u) &&
 	    addr != 0x5100u && addr != 0x5101u &&
 	    addr != 0x5114u && addr != 0x5115u &&
 	    addr != 0x5127u && addr != 0x5130u)
@@ -1484,6 +1490,14 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 
 		copied = copy_from_user(&byte, buf, sz);
 
+		/* Do not clock any NES write strobe with an uninitialized
+		 * or partially copied user byte, including legacy paths.
+		 */
+		if (copied && IS_NES()) {
+			err = -EFAULT;
+			goto failed;
+		}
+
 		switch (mode) {
 			case MD_ROM:
 				if (slot->fram_mode) {
@@ -1558,10 +1572,6 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 				;;
 			case NES_PRG:
 			case NES_MMC5_SRAM:
-				if (tight_nes && copied) {
-					err = -EFAULT;
-					goto failed;
-				}
 				dev_info(&slot->dev, "%s: write NES CPU/PRG/SRAM %08x %02x\n", __func__, addr, byte);
 				if (tight_nes) {
 					if (retrode3_nes_short_m2_allowed(slot))
@@ -1634,10 +1644,6 @@ static void write_prg_byte(unsigned int address, uint8_t data) {
 			case NES_CHR: {
 				unsigned int d;
 
-				if (copied) {
-					err = -EFAULT;
-					goto failed;
-				}
 				/* Never drive the PPU data lane while /RD is active.
 				 * Preserve the upstream M2-low write sequence and
 				 * keep /RD inactive for the entire write.

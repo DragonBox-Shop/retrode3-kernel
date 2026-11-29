@@ -51,3 +51,28 @@ Target: Retrode 2.9.5 X1600, lx16+retrode3.dtsi.
   during scheduler/USB/IRQ load and between separate syscalls.
 - No build, electrical measurement or new hardware CRC claimed.
   Do not merge to develop/master until tested.
+
+## Follow-up: CPU write dispatch audit
+
+- The OSCR HAL selects the $7000-$7003 physical register window for
+  SMD133 mapper 268 submapper 2. Its existing native mock asserts those
+  exact addresses, but kernel develop only qualifies $5000-$5003 and
+  $6000-$6003 for short-M2 writes. The $7000 window therefore silently
+  uses the old sleeping GPIO path, despite the same reset-sensitive ASIC.
+- Add only these four existing NES_PRG addresses to the qualified native
+  timing dispatch. ROMSEL remains inactive below $8000. This is not a
+  new raw write permission, a save-write feature or a mapper approval.
+  The existing short-M2 runtime A/B switch and legacy fallback remain.
+- Check the WE descriptor array and reject FRAM mode at qualification.
+- All legacy NES modes now reject a failed copy_from_user before
+  performing any address/data/strobe sequence. Previously the copy
+  error was tested after the write (except the qualified tight path).
+  This prevents a write with a partially copied or invalid byte.
+- Build and tests are pending. Capture M2 low/high, CPU R/W, /ROMSEL
+  and data on $5000/$6000/$7000, check that /ROMSEL never asserts in
+  these windows, and measure inter-syscall idle. Compare known Metal
+  Storm CRC on original and experimental kernel. Test submapper 2
+  separately if a real board is available. The existing mock verifies
+  logical register addresses, not electrical dispatch or timing.
+- Fault-injection acceptance: unreadable userspace byte returns EFAULT
+  without an active write strobe, for ordinary, short and CHR paths.
