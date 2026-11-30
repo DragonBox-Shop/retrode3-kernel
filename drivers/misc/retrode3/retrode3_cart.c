@@ -1602,7 +1602,8 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	if (plain_nes && !count)
 		return 0;
 
-	/* Both latch modes accept exactly one Boolean byte and never WE.
+	/* Both latch modes accept exactly one Boolean byte. Only ordinary
+	 * SRAM uses WE0, at the exact mapper register, with cart CE inactive.
 	 * Keep the SRAM/FRAM software states mutually exclusive.
 	 */
 	if ((mode == MD_ENSRAM || mode == MD_SRAM_LATCH) &&
@@ -1700,7 +1701,7 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 				break;
 				;;
 			case MD_ENSRAM:
-			case MD_SRAM_LATCH: { /* shared TIME-only latch pulse */
+			case MD_SRAM_LATCH: { /* bounded mapper latch cycle */
 				struct retrode3_bus *bus = slot->bus;
 				bool *latch_mode = mode == MD_SRAM_LATCH ?
 					&slot->sram_mode : &slot->fram_mode;
@@ -1713,9 +1714,10 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 					err = -EINVAL;
 					goto failed;
 				}
-				/* Ordinary SRAM boards can decode A7..A1: drive the
-				 * actual SRAM register $A130F1. Only Sonic3 needs the
-				 * special address with A10 high. Never assert CE/OE/WE.
+				/* Ordinary SRAM boards may decode A7..A1 and WE0:
+				 * drive $A130F1 with TIME and a low-lane write pulse.
+				 * CE, OE and WE8 stay inactive. Sonic3 retains its
+				 * original safe address and TIME-only pulse, no WE.
 				 */
 				select_slot(bus, NULL);
 				err = set_bus_bit(bus->oe, 1);
@@ -1738,6 +1740,19 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 					if (byte)
 						WRITE_ONCE(*latch_mode, true);
 					err = TIME_LOW;
+					if (!err && mode == MD_SRAM_LATCH) {
+						/* Data and address already stable; keep TIME
+						 * asserted across both edges of WE0.
+						 */
+						_delay_us(1);
+						err = MD_WE0_LOW;
+						if (!err)
+							_delay_us(1);
+						restore = MD_WE0_HIGH;
+						if (!err) err = restore;
+						if (!err)
+							_delay_us(1);
+					}
 					if (!err) {
 						_delay_us(1);
 						err = TIME_HIGH;
@@ -1747,6 +1762,11 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 							WRITE_ONCE(*latch_mode, byte != 0);
 						}
 					}
+				}
+				/* On every exit release WE0 before TIME and data. */
+				if (mode == MD_SRAM_LATCH) {
+					restore = MD_WE0_HIGH;
+					if (!err) err = restore;
 				}
 				restore = TIME_HIGH;
 				if (!err) err = restore;

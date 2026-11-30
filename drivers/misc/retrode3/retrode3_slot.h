@@ -48,7 +48,7 @@
 #define MD_FLASH	unused 0x04 unused
 #define MD_ENSRAM	5	// write D0 with TIME impulse (address ignored) without WE - switches to FRAM mode
 #define MD_EEPMODE	6
-#define MD_SRAM_LATCH	7	// TIME-only ordinary SRAM latch, no FRAM read mode
+#define MD_SRAM_LATCH	7	// ordinary SRAM mapper write at A130F1, no FRAM read mode
 
 #define SNES_REGULAR	MODE_SIMPLE_BUS
 #define SNES_HIROM	9
