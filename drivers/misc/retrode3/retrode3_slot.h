@@ -48,6 +48,7 @@
 #define MD_FLASH	unused 0x04 unused
 #define MD_ENSRAM	5	// write D0 with TIME impulse (address ignored) without WE - switches to FRAM mode
 #define MD_EEPMODE	6
+#define MD_SRAM_LATCH	7	// TIME-only ordinary SRAM latch, no FRAM read mode
 
 #define SNES_REGULAR	MODE_SIMPLE_BUS
 #define SNES_HIROM	9
@@ -99,6 +100,7 @@ struct retrode3_slot {
 	struct retrode3_controller controllers[4];
 // nur für MD und FRAM
 	bool fram_mode;		// FRAM mode (SONIC3) has been activated through MD_MODE_ENSRAM
+	bool sram_mode;		// ordinary SRAM latch state (software tracking)
 };
 
 /* Each open slot FD gets its own Flash identity authorization.
