@@ -210,15 +210,30 @@ static bool retrode3_is_nes_slot(struct retrode3_slot *slot)
 				      "openpandora,retrode3-slot-nes");
 }
 
-static int retrode3_nes_check_present(struct retrode3_file_context *ctx)
+static int retrode3_cart_check_present(struct retrode3_file_context *ctx)
 {
 	int present = gpiod_get_value(ctx->slot->cd);
 
 	if (present < 0)
 		return present;
-	if (!present || ctx->nes_cd_epoch != atomic_read(&ctx->slot->cd_epoch))
+	if (!present || ctx->cart_cd_epoch != atomic_read(&ctx->slot->cd_epoch))
 		return -ENODEV;
 	return 0;
+}
+
+/* MD header/Save word reads and the FRAM latch use the same per-open
+ * presence generation as NES. GBx and sense-independent adapters keep
+ * their separate policy. No changes to the optimized ROM bulk path.
+ */
+static bool retrode3_md_save_access(struct retrode3_file_context *ctx,
+                                    loff_t pos)
+{
+	u32 mode = pos >> 24;
+
+	return !ctx->gbx_profile &&
+	       of_device_is_compatible(ctx->slot->dev.of_node,
+					"openpandora,retrode3-slot-megadrive") &&
+	       (mode == MD_P10 || mode == MD_ENSRAM);
 }
 
 /*
@@ -635,6 +650,22 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		return -EOPNOTSUPP;
 	if (plain_nes && !count)
 		return 0;
+
+	/* Mode 5 read is status, not a physical read cycle. Never assert
+	 * cartridge CE at a stale address just to query the software latch.
+	 */
+	if (mode == MD_ENSRAM && is_md) {
+		u8 state = READ_ONCE(slot->fram_mode);
+
+		if (!count)
+			return 0;
+		if (count != 1)
+			return -EINVAL;
+		if (copy_to_user(buf, &state, 1))
+			return -EFAULT;
+		*ppos += 1;
+		return 1;
+	}
 
 	/*
 	 * Keep adapter access read-only, allowlisted by physical slot, and
@@ -1564,6 +1595,15 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	if (plain_nes && !count)
 		return 0;
 
+	/* Existing Sonic3 mode: exactly one Boolean latch byte, no ordinary
+	 * WE strobes. Reject malformed requests before selecting any cart.
+	 */
+	if (mode == MD_ENSRAM &&
+	    (!of_device_is_compatible(slot->dev.of_node,
+				      "openpandora,retrode3-slot-megadrive") ||
+	     count != 1 || slot->bus_width != 16))
+		return -EINVAL;
+
 	if ((slot->bus_width != 16 || !slot->fram_mode) && mode != MD_ENSRAM)
 		select_slot(slot->bus, slot);	// activate cart enable
 
@@ -1591,7 +1631,7 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 		/* Do not clock any NES write strobe with an uninitialized
 		 * or partially copied user byte, including legacy paths.
 		 */
-		if (copied && IS_NES()) {
+		if (copied && (IS_NES() || mode == MD_ENSRAM)) {
 			err = -EFAULT;
 			goto failed;
 		}
@@ -1646,28 +1686,57 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 				TIME_HIGH;
 				break;
 				;;
-			case MD_ENSRAM:	// write to D0..D7 with active TIME impulse but no WE0
-//				dev_info(&slot->dev, "%s: write MD_ENSRAM %08x %02x\n", __func__, addr, byte);
-				// IMPORTANT: if A10 = 0 and A21 = 1, writing the mapper in MD_TIME mode may already enable the CE and lead to data loss!
-				// so make sure that if you write in MD_TIME mode with either A10 = 1 or A21 = 0 (0x03a13001 is NOT AT ALL safe)
-				select_slot(slot->bus, NULL);	// deactivate cart enable (if still enabled)
-#if 0	// ignore address
-				err = _set_address(mode, slot, addr);	// 24 bit address and A0 determines lower/upper byte
-				if(err < 0)
+			case MD_ENSRAM: { /* TIME-only Sonic3 FRAM latch */
+				struct retrode3_bus *bus = slot->bus;
+				unsigned int d;
+				int restore;
+
+				if (byte > 1 || !bus->datas || bus->datas->ndescs != 16 ||
+				    !bus->we || bus->we->ndescs != 2 ||
+				    IS_ERR_OR_NULL(bus->time) || IS_ERR_OR_NULL(bus->oe)) {
+					err = -EINVAL;
 					goto failed;
-#endif
-				err = _set_address(mode, slot, 1<<10);	// make sure we do NOT have A10 = 0 or A21 = 1 as this might activate CE too early
-				if(err < 0)
+				}
+				/* Keep the existing safe address and pulse duration.
+				 * Never assert CE, OE, WE0 or WE8 during the latch.
+				 */
+				select_slot(bus, NULL);
+				err = set_bus_bit(bus->oe, 1);
+				if (!err) err = TIME_HIGH;
+				if (!err) err = MD_WE0_HIGH;
+				if (!err) err = gpiod_set_value(bus->we->desc[1], 0);
+				if (!err) err = _set_address(mode, slot, 1 << 10);
+				for (d = 0; !err && d < 8; ++d)
+					err = gpiod_direction_output(bus->datas->desc[d],
+								     (byte >> d) & 1);
+				for (d = 8; !err && d < 16; ++d)
+					err = gpiod_direction_input(bus->datas->desc[d]);
+				if (!err)
+					err = retrode3_cart_check_present(ctx);
+				if (!err) {
+					/* If enable fails after the strobe starts, retain
+					 * FRAM-safe read mode until an explicit disable.
+					 */
+					if (byte)
+						WRITE_ONCE(slot->fram_mode, true);
+					err = TIME_LOW;
+					if (!err) {
+						_delay_us(1);
+						err = TIME_HIGH;
+						if (!err)
+							WRITE_ONCE(slot->fram_mode, byte != 0);
+					}
+				}
+				restore = TIME_HIGH;
+				if (!err) err = restore;
+				for (d = 0; d < 16; ++d) {
+					restore = gpiod_direction_input(bus->datas->desc[d]);
+					if (!err) err = restore;
+				}
+				if (err)
 					goto failed;
-				set_half(slot->bus, byte, 1);	// set to D0..D7
-				TIME_LOW;
-				_delay_us(1);	// there is no WE0!
-				TIME_HIGH;
-				end_drive_word(slot->bus);
-				slot->fram_mode = byte != 0;	// remember
-// printk("%s: fram_mode=%d\n", __func__, slot->fram_mode);
 				break;
-				;;
+			}
 			case NES_PRG:
 			case NES_MMC5_SRAM:
 				dev_info(&slot->dev, "%s: write NES CPU/PRG/SRAM %08x %02x\n", __func__, addr, byte);
@@ -1985,7 +2054,7 @@ static int retrode3_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	}
 	ctx->slot = slot;
-	ctx->nes_cd_epoch = atomic_read(&slot->cd_epoch);
+	ctx->cart_cd_epoch = atomic_read(&slot->cd_epoch);
 	ctx->gbx_profile = gbx_md_test && retrode3_gbx_md_slot(slot);
 	if (ctx->gbx_profile)
 		gbx_profile_users++;
@@ -2029,12 +2098,13 @@ static ssize_t retrode3_scoped_read(struct file *file, char __user *buf,
 	else
 	{
 		struct retrode3_file_context *ctx = file->private_data;
-		bool nes = retrode3_is_nes_slot(ctx->slot);
-		int present = nes ? retrode3_nes_check_present(ctx) : 0;
+		bool check = retrode3_is_nes_slot(ctx->slot) ||
+			     retrode3_md_save_access(ctx, *ppos);
+		int present = check ? retrode3_cart_check_present(ctx) : 0;
 
 		ret = present ? present : retrode3_read(file, buf, count, ppos);
-		if (nes && ret >= 0) {
-			present = retrode3_nes_check_present(ctx);
+		if (check && ret >= 0) {
+			present = retrode3_cart_check_present(ctx);
 			if (present)
 				ret = present;
 		}
@@ -2057,12 +2127,13 @@ static ssize_t retrode3_scoped_write(struct file *file, const char __user *buf,
 	else
 	{
 		struct retrode3_file_context *ctx = file->private_data;
-		bool nes = retrode3_is_nes_slot(ctx->slot);
-		int present = nes ? retrode3_nes_check_present(ctx) : 0;
+		bool check = retrode3_is_nes_slot(ctx->slot) ||
+			     retrode3_md_save_access(ctx, *ppos);
+		int present = check ? retrode3_cart_check_present(ctx) : 0;
 
 		ret = present ? present : retrode3_write(file, buf, count, ppos);
-		if (nes && ret >= 0) {
-			present = retrode3_nes_check_present(ctx);
+		if (check && ret >= 0) {
+			present = retrode3_cart_check_present(ctx);
 			if (present)
 				ret = present;
 		}
@@ -2147,11 +2218,11 @@ static long retrode3_scoped_ioctl(struct file *file, unsigned int cmd,
 		struct retrode3_file_context *ctx = file->private_data;
 
 		ret = retrode3_is_nes_slot(ctx->slot) ?
-			retrode3_nes_check_present(ctx) : -EOPNOTSUPP;
+			retrode3_cart_check_present(ctx) : -EOPNOTSUPP;
 		if (!ret)
 			ret = retrode3_nes_soft_reset(file, arg);
 		if (!ret)
-			ret = retrode3_nes_check_present(ctx);
+			ret = retrode3_cart_check_present(ctx);
 	}
 	else
 		ret = retrode3_flash_ioctl(file, cmd, arg);
@@ -2306,8 +2377,13 @@ static void retrode3_update_cd(struct retrode3_slot *slot)
 		led_trigger_event(slot->status_led_trigger,
 				  cd_state ? LED_FULL : LED_OFF);
 
-		if (slot->bus_width == 16 && cd_state == 0)
-			set_slot_power_mV(slot, 3300);	// turn off 5V mode (for MD slot)
+		if (slot->bus_width == 16 && cd_state == 0) {
+			/* The next cartridge must never inherit the old Sonic3
+			 * software mode. Do not send a latch pulse on removal.
+			 */
+			WRITE_ONCE(slot->fram_mode, false);
+			set_slot_power_mV(slot, 3300);
+		}
 
 		envp[0] = kasprintf(GFP_KERNEL, "SLOT=%s", dev_name(&slot->dev));
 		len = sense_show(&slot->dev, NULL, buf);

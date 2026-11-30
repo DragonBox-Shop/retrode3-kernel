@@ -109,7 +109,7 @@ struct retrode3_file_context {
 	bool gbx_profile;
 	bool flash_identified;
 	int flash_cd_epoch;
-	int nes_cd_epoch; /* invalidate an open NES handle on detected removal */
+	int cart_cd_epoch; /* invalidate scoped NES/MD handles on detected removal */
 };
 
 /* retrode3 bus client match table */
