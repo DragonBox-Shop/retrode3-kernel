@@ -49,6 +49,7 @@
 #define MD_ENSRAM	5	// write D0 with TIME impulse (address ignored) without WE - switches to FRAM mode
 #define MD_EEPMODE	6
 #define MD_SRAM_LATCH	7	// ordinary SRAM mapper write at A130F1, no FRAM read mode
+#define MD_SRAM_WRITE	8	// bounded SRAM data write, requires same-open latch
 
 #define SNES_REGULAR	MODE_SIMPLE_BUS
 #define SNES_HIROM	9
@@ -101,6 +102,7 @@ struct retrode3_slot {
 // nur für MD und FRAM
 	bool fram_mode;		// FRAM mode (SONIC3) has been activated through MD_MODE_ENSRAM
 	bool sram_mode;		// ordinary SRAM latch state (software tracking)
+	u32 sram_latch_epoch;	// invalidate write authority on every mapper command
 };
 
 /* Each open slot FD gets its own Flash identity authorization.
@@ -112,6 +114,8 @@ struct retrode3_file_context {
 	bool flash_identified;
 	int flash_cd_epoch;
 	int cart_cd_epoch; /* invalidate scoped NES/MD handles on detected removal */
+	bool sram_latch_owned;
+	u32 sram_latch_epoch;
 };
 
 /* retrode3 bus client match table */

@@ -233,7 +233,8 @@ static bool retrode3_md_save_access(struct retrode3_file_context *ctx,
 	return !ctx->gbx_profile &&
 	       of_device_is_compatible(ctx->slot->dev.of_node,
 					"openpandora,retrode3-slot-megadrive") &&
-	       (mode == MD_P10 || mode == MD_ENSRAM || mode == MD_SRAM_LATCH);
+	       (mode == MD_P10 || mode == MD_ENSRAM || mode == MD_SRAM_LATCH ||
+		mode == MD_SRAM_WRITE);
 }
 
 /*
@@ -669,6 +670,9 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		*ppos += 1;
 		return 1;
 	}
+
+	if (mode == MD_SRAM_WRITE)
+		return -EOPNOTSUPP;
 
 	/* Never present banked save bytes as a normal ROM dump. */
 	if (is_md && READ_ONCE(slot->sram_mode) && mode != MD_P10)
@@ -1529,6 +1533,101 @@ failed:
 	return err;
 }
 
+/* SRAM data primitive, distinct from legacy MD_ROM/Flash writes.
+ * A same-open mapper latch is required, but userspace must independently
+ * establish cartridge identity, geometry and a verified durable backup.
+ * One odd/even byte or one aligned big-endian word only.
+ */
+static ssize_t retrode3_md_sram_write(struct retrode3_file_context *ctx,
+		const char __user *buf, size_t count, loff_t *ppos, u32 addr)
+{
+	struct retrode3_slot *slot = ctx->slot;
+	struct retrode3_bus *bus = slot->bus;
+	u8 data[2];
+	bool low, high;
+	unsigned int d;
+	int err, ret;
+
+	if (ctx->gbx_profile ||
+	    !of_device_is_compatible(slot->dev.of_node,
+				     "openpandora,retrode3-slot-megadrive") ||
+	    slot->bus_width != 16 || slot->addr_width != 24 ||
+	    !READ_ONCE(slot->sram_mode) || READ_ONCE(slot->fram_mode) ||
+	    !ctx->sram_latch_owned ||
+	    ctx->sram_latch_epoch != slot->sram_latch_epoch)
+		return -EPERM;
+	if ((count != 1 && count != 2) ||
+	    (count == 2 && (addr & 1)) ||
+	    addr < 0x200000u || addr >= 0x210000u ||
+	    count > 0x210000u - addr)
+		return -EINVAL;
+	if (!bus->datas || bus->datas->ndescs != 16 ||
+	    !bus->we || bus->we->ndescs != 2 ||
+	    IS_ERR_OR_NULL(bus->time) || IS_ERR_OR_NULL(bus->oe) ||
+	    IS_ERR_OR_NULL(slot->ce) ||
+	    !gpiod_is_active_low(bus->time) ||
+	    !gpiod_is_active_low(bus->we->desc[0]) ||
+	    !gpiod_is_active_low(bus->we->desc[1]) ||
+	    !gpiod_is_active_low(slot->ce))
+		return -EOPNOTSUPP;
+	if (copy_from_user(data, buf, count))
+		return -EFAULT;
+	err = retrode3_cart_check_present(ctx);
+	if (err)
+		return err;
+
+	low = count == 2 || (addr & 1);
+	high = count == 2 || !(addr & 1);
+	select_slot(bus, NULL);
+	err = set_bus_bit(bus->oe, 1);
+	if (!err) err = TIME_HIGH;
+	if (!err) err = MD_WE0_HIGH;
+	if (!err) err = gpiod_set_value(bus->we->desc[1], 0);
+	if (!err) err = _set_address(MD_SRAM_WRITE, slot, addr);
+	for (d = 0; !err && d < 16; ++d) {
+		if (d < 8 && low)
+			err = gpiod_direction_output(bus->datas->desc[d],
+					(data[count == 2 ? 1 : 0] >> d) & 1);
+		else if (d >= 8 && high)
+			err = gpiod_direction_output(bus->datas->desc[d],
+					(data[0] >> (d - 8)) & 1);
+		else
+			err = gpiod_direction_input(bus->datas->desc[d]);
+	}
+	if (!err) err = retrode3_cart_check_present(ctx);
+	if (!err) {
+		/* Original OSCR writeWord: stable address/data, WE low,
+		 * then CE low, CE high before WE high. Lane strobes are
+		 * explicit on Retrode3; unused lane remains inactive.
+		 */
+		_delay_us(1);
+		if (low) err = MD_WE0_LOW;
+		if (!err && high) err = gpiod_set_value(bus->we->desc[1], 1);
+		if (!err) {
+			select_slot(bus, slot);
+			_delay_us(1);
+			select_slot(bus, NULL);
+		}
+	}
+	select_slot(bus, NULL);
+	ret = MD_WE0_HIGH;
+	if (!err) err = ret;
+	ret = gpiod_set_value(bus->we->desc[1], 0);
+	if (!err) err = ret;
+	_delay_us(1);
+	for (d = 0; d < 16; ++d) {
+		ret = gpiod_direction_input(bus->datas->desc[d]);
+		if (!err) err = ret;
+	}
+	if (!err) err = retrode3_cart_check_present(ctx);
+	if (err) {
+		ctx->sram_latch_owned = false;
+		return err;
+	}
+	*ppos += count;
+	return count;
+}
+
 static ssize_t retrode3_write(struct file *file, const char __user *buf,
 			 size_t count, loff_t *ppos)
 {
@@ -1558,6 +1657,9 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	/* No cart writes are permitted in the bench experiment. */
 	if (legacy_bridge_hiz_test)
 		return -EOPNOTSUPP;
+
+	if (mode == MD_SRAM_WRITE)
+		return retrode3_md_sram_write(ctx, buf, count, ppos, addr);
 
 	/* The legacy NES_REG stub never generated a real strobe. Limit
 	 * this write-only mode to the two reviewed ROM bank registers.
@@ -1714,6 +1816,10 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 					err = -EINVAL;
 					goto failed;
 				}
+				if (mode == MD_SRAM_LATCH) {
+					ctx->sram_latch_owned = false;
+					slot->sram_latch_epoch++;
+				}
 				/* Ordinary SRAM boards may decode A7..A1 and WE0:
 				 * drive $A130F1 with TIME and a low-lane write pulse.
 				 * CE, OE and WE8 stay inactive. Sonic3 retains its
@@ -1776,6 +1882,10 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 				}
 				if (err)
 					goto failed;
+				if (mode == MD_SRAM_LATCH && byte) {
+					ctx->sram_latch_epoch = slot->sram_latch_epoch;
+					ctx->sram_latch_owned = true;
+				}
 				break;
 			}
 			case NES_PRG:
