@@ -1609,7 +1609,7 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	    (!of_device_is_compatible(slot->dev.of_node,
 				      "openpandora,retrode3-slot-megadrive") ||
 	     count != 1 || slot->bus_width != 16 ||
-	     (mode == MD_SRAM_LATCH && addr != 0xa13001u)))
+	     (mode == MD_SRAM_LATCH && addr != 0xa130f1u)))
 		return -EINVAL;
 	if (READ_ONCE(slot->sram_mode) && mode != MD_SRAM_LATCH)
 		return -EBUSY;
@@ -1713,15 +1713,17 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 					err = -EINVAL;
 					goto failed;
 				}
-				/* Keep the existing safe address and pulse duration.
-				 * Never assert CE, OE, WE0 or WE8 during the latch.
+				/* Ordinary SRAM boards can decode A7..A1: drive the
+				 * actual SRAM register $A130F1. Only Sonic3 needs the
+				 * special address with A10 high. Never assert CE/OE/WE.
 				 */
 				select_slot(bus, NULL);
 				err = set_bus_bit(bus->oe, 1);
 				if (!err) err = TIME_HIGH;
 				if (!err) err = MD_WE0_HIGH;
 				if (!err) err = gpiod_set_value(bus->we->desc[1], 0);
-				if (!err) err = _set_address(mode, slot, 1 << 10);
+				if (!err) err = _set_address(mode, slot,
+					mode == MD_SRAM_LATCH ? addr : 1 << 10);
 				for (d = 0; !err && d < 8; ++d)
 					err = gpiod_direction_output(bus->datas->desc[d],
 								     (byte >> d) & 1);
