@@ -31,7 +31,7 @@ static struct class *retrode3_class;
 
 /* should depend on .compatible since it controls hardware peculiarities */
 
-#define IS_MD()	(mode >= MD_ROM && mode <= MD_EEPMODE)
+#define IS_MD()	(mode >= MD_ROM && mode <= MD_SRAM_LATCH)
 #define IS_SNES()	(mode == SNES_REGULAR || mode == SNES_HIROM)
 #define IS_NES()	(mode >= NES_PRG && mode <= NES_WRAM)
 
@@ -233,7 +233,7 @@ static bool retrode3_md_save_access(struct retrode3_file_context *ctx,
 	return !ctx->gbx_profile &&
 	       of_device_is_compatible(ctx->slot->dev.of_node,
 					"openpandora,retrode3-slot-megadrive") &&
-	       (mode == MD_P10 || mode == MD_ENSRAM);
+	       (mode == MD_P10 || mode == MD_ENSRAM || mode == MD_SRAM_LATCH);
 }
 
 /*
@@ -651,11 +651,14 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 	if (plain_nes && !count)
 		return 0;
 
-	/* Mode 5 read is status, not a physical read cycle. Never assert
-	 * cartridge CE at a stale address just to query the software latch.
+	/* Latch reads report software state without any physical bus cycle.
+	 * Ordinary SRAM and Sonic3 FRAM have distinct data-read modes.
 	 */
-	if (mode == MD_ENSRAM && is_md) {
-		u8 state = READ_ONCE(slot->fram_mode);
+	if (mode == MD_SRAM_LATCH && (!is_md || addr != 0))
+		return -EINVAL;
+	if ((mode == MD_ENSRAM && is_md) || mode == MD_SRAM_LATCH) {
+		u8 state = mode == MD_SRAM_LATCH ? READ_ONCE(slot->sram_mode) :
+			READ_ONCE(slot->fram_mode);
 
 		if (!count)
 			return 0;
@@ -666,6 +669,10 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		*ppos += 1;
 		return 1;
 	}
+
+	/* Never present banked save bytes as a normal ROM dump. */
+	if (is_md && READ_ONCE(slot->sram_mode) && mode != MD_P10)
+		return -EBUSY;
 
 	/*
 	 * Keep adapter access read-only, allowlisted by physical slot, and
@@ -1595,16 +1602,22 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	if (plain_nes && !count)
 		return 0;
 
-	/* Existing Sonic3 mode: exactly one Boolean latch byte, no ordinary
-	 * WE strobes. Reject malformed requests before selecting any cart.
+	/* Both latch modes accept exactly one Boolean byte and never WE.
+	 * Keep the SRAM/FRAM software states mutually exclusive.
 	 */
-	if (mode == MD_ENSRAM &&
+	if ((mode == MD_ENSRAM || mode == MD_SRAM_LATCH) &&
 	    (!of_device_is_compatible(slot->dev.of_node,
 				      "openpandora,retrode3-slot-megadrive") ||
-	     count != 1 || slot->bus_width != 16))
+	     count != 1 || slot->bus_width != 16 ||
+	     (mode == MD_SRAM_LATCH && addr != 0xa13001u)))
 		return -EINVAL;
+	if (READ_ONCE(slot->sram_mode) && mode != MD_SRAM_LATCH)
+		return -EBUSY;
+	if (mode == MD_SRAM_LATCH && READ_ONCE(slot->fram_mode))
+		return -EBUSY;
 
-	if ((slot->bus_width != 16 || !slot->fram_mode) && mode != MD_ENSRAM)
+	if ((slot->bus_width != 16 || !slot->fram_mode) &&
+	    mode != MD_ENSRAM && mode != MD_SRAM_LATCH)
 		select_slot(slot->bus, slot);	// activate cart enable
 
 	if (addr + count >= EOF) {
@@ -1631,7 +1644,7 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 		/* Do not clock any NES write strobe with an uninitialized
 		 * or partially copied user byte, including legacy paths.
 		 */
-		if (copied && (IS_NES() || mode == MD_ENSRAM)) {
+		if (copied && (IS_NES() || mode == MD_ENSRAM || mode == MD_SRAM_LATCH)) {
 			err = -EFAULT;
 			goto failed;
 		}
@@ -1686,8 +1699,11 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 				TIME_HIGH;
 				break;
 				;;
-			case MD_ENSRAM: { /* TIME-only Sonic3 FRAM latch */
+			case MD_ENSRAM:
+			case MD_SRAM_LATCH: { /* shared TIME-only latch pulse */
 				struct retrode3_bus *bus = slot->bus;
+				bool *latch_mode = mode == MD_SRAM_LATCH ?
+					&slot->sram_mode : &slot->fram_mode;
 				unsigned int d;
 				int restore;
 
@@ -1715,16 +1731,19 @@ if ((addr &0xff) == 0) dev_info(&slot->dev, "%s: write mode=%02x %08x %08x\n", _
 					err = retrode3_cart_check_present(ctx);
 				if (!err) {
 					/* If enable fails after the strobe starts, retain
-					 * FRAM-safe read mode until an explicit disable.
+					 * the conservative state until explicit disable.
 					 */
 					if (byte)
-						WRITE_ONCE(slot->fram_mode, true);
+						WRITE_ONCE(*latch_mode, true);
 					err = TIME_LOW;
 					if (!err) {
 						_delay_us(1);
 						err = TIME_HIGH;
-						if (!err)
-							WRITE_ONCE(slot->fram_mode, byte != 0);
+						if (!err) {
+							if (mode == MD_SRAM_LATCH)
+								_delay_us(1);
+							WRITE_ONCE(*latch_mode, byte != 0);
+						}
 					}
 				}
 				restore = TIME_HIGH;
@@ -2378,10 +2397,11 @@ static void retrode3_update_cd(struct retrode3_slot *slot)
 				  cd_state ? LED_FULL : LED_OFF);
 
 		if (slot->bus_width == 16 && cd_state == 0) {
-			/* The next cartridge must never inherit the old Sonic3
-			 * software mode. Do not send a latch pulse on removal.
+			/* Never inherit a previous cartridge's software latch state.
+			 * Do not send a latch pulse on removal.
 			 */
 			WRITE_ONCE(slot->fram_mode, false);
+			WRITE_ONCE(slot->sram_mode, false);
 			set_slot_power_mV(slot, 3300);
 		}
 
