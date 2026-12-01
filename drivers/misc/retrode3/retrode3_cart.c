@@ -662,7 +662,7 @@ static int retrode3_snes_read_finish(struct retrode3_slot *slot)
 	 * controller, raw sysfs and other cartridge transactions. */
 	select_slot(slot->bus, NULL);
 	if (!err) {
-		ret = set_address(slot->bus, 0x008000);
+		ret = _set_address(SNES_REGULAR, slot, 0x008000);
 		if (ret)
 			err = ret;
 	}
