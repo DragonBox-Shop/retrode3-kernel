@@ -1551,7 +1551,8 @@ static ssize_t retrode3_md_sram_write(struct retrode3_file_context *ctx,
 	if (ctx->gbx_profile ||
 	    !of_device_is_compatible(slot->dev.of_node,
 				     "openpandora,retrode3-slot-megadrive") ||
-	    slot->bus_width != 16 || slot->addr_width != 24 ||
+	    /* MD exposes 23 word-address bits; A0 selects the byte lane. */
+	    slot->bus_width != 16 || slot->addr_width != 23 ||
 	    !READ_ONCE(slot->sram_mode) || READ_ONCE(slot->fram_mode) ||
 	    !ctx->sram_latch_owned ||
 	    ctx->sram_latch_epoch != slot->sram_latch_epoch)
