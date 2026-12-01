@@ -692,6 +692,21 @@ static int retrode3_snes_read_finish(struct retrode3_slot *slot)
 	return err;
 }
 
+/* Called under gbx_profile_lock; a failed detect is treated as present. */
+static bool retrode3_snes_present(struct retrode3_bus *bus)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bus->slots); ++i) {
+		struct retrode3_slot *slot = bus->slots[i];
+
+		if (slot && of_device_is_compatible(slot->dev.of_node,
+				"openpandora,retrode3-slot-snes"))
+			return gpiod_get_value(slot->cd) != 0;
+	}
+	return false;
+}
+
 static ssize_t retrode3_read(struct file *file, char __user *buf,
 			size_t count, loff_t *ppos)
 {

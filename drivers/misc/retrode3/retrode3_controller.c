@@ -30,6 +30,7 @@ static void retrode3_polling_work(struct work_struct *work)
 
 	int cycle;
 	int w;
+	bool snes_present;
 	u64 word[ARRAY_SIZE(slot->controllers)] = { 0, 0, 0, 0 };	// left and right controllers
 
 #if 0
@@ -47,6 +48,29 @@ static void retrode3_polling_work(struct work_struct *work)
 	if (gbx_md_test || slot->bus->gbx_active ||
 	    mutex_is_locked(&slot->bus->select_lock))
 		goto unlock;
+	snes_present = retrode3_snes_present(slot->bus);
+	/* A/B retention test proved that enabling polling with SNES inserted
+	 * can corrupt saves. Default to the hardware-tested safe behavior.
+	 * In the diagnostic variant exclude the entire scoped SNES session,
+	 * including inter-block gaps, not just individual read syscalls.
+	 */
+	if (snes_present &&
+	    (!READ_ONCE(snes_controller_poll_test) || READ_ONCE(legacy_bridge_hiz_test)))
+		goto unlock;
+	if (snes_present) {
+		/* Do not inherit a previous cartridge's address or strobes.
+		 * All A21/A22 controller transitions preserve A15=1, with
+		 * A13/A14=0, outside standard SRAM windows.
+		 */
+		w = retrode3_snes_read_idle(slot);
+		if (!w)
+			w = set_address(slot->bus, 0x008000);
+		if (w || gpiod_get_raw_value(slot->bus->addrs->desc[15]) != 1) {
+			dev_err_ratelimited(&slot->dev,
+				"SNES controller test: failed to establish safe address\n");
+			goto unlock;
+		}
+	}
 	select_slot(slot->bus, slot);
 
 	/* SEGA controller
@@ -65,8 +89,7 @@ static void retrode3_polling_work(struct work_struct *work)
 		retrode3_set_select(slot, cycle%2);
 		w = read_word(slot->bus);	// D0..D5 are Controller 1 and D8..D13 Controller 2
 		if(w < 0) { // invalid read
-			select_slot(slot->bus, NULL);
-			goto unlock;
+			goto finish;
 		}
 		for (i=0; i<2; i++)
 			word[i] = (word[i] << 8) | ((w >> slot->controllers[i].data_offset) & 0x3f);
@@ -98,8 +121,7 @@ static void retrode3_polling_work(struct work_struct *work)
 		w = read_word(slot->bus);	// D7 and D15 are relevant
 // printk("%s %d: %x %llx %llx\n", __func__, line, w, word[2], word[3]);
 		if(w < 0) { // invalid read
-			select_slot(slot->bus, NULL);
-			goto unlock;
+			goto finish;
 		}
 		for (i = 2; i < 4; i++) {
 			word[i] = (word[i] << 1) | ((w >> slot->controllers[i].data_offset) & 0x1);
@@ -178,7 +200,11 @@ static void retrode3_polling_work(struct work_struct *work)
 		c->last_state = state;
 		c->state_valid = true;
 	}
-	select_slot(slot->bus, NULL);
+finish:
+	if (snes_present)
+		retrode3_snes_read_finish(slot);
+	else
+		select_slot(slot->bus, NULL);
 unlock:
 	mutex_unlock(&gbx_profile_lock);
 reschedule:

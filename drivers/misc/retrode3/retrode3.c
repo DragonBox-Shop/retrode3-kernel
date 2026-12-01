@@ -37,6 +37,14 @@ dazu retrode3_device mit Pointer auf den bus
  * GPIO outputs when a passive Retrode2 adapter bridges MD control pins.
  * High-Z does not electrically isolate a populated second cartridge.
  */
+/* Keep the verified retention-safe polling isolation by default.
+ * Explicit diagnostic opt-in only, using an expendable SNES save.
+ */
+static bool snes_controller_poll_test;
+module_param_named(snes_controller_poll_test, snes_controller_poll_test, bool, 0644);
+MODULE_PARM_DESC(snes_controller_poll_test,
+	"BENCH ONLY: guarded controller polling outside SNES hardware sessions");
+
 static bool legacy_bridge_hiz_test;
 module_param_named(legacy_bridge_hiz_test, legacy_bridge_hiz_test, bool, 0644);
 MODULE_PARM_DESC(legacy_bridge_hiz_test,
