@@ -2408,6 +2408,7 @@ static int retrode3_open(struct inode *inode, struct file *file)
 	if (ctx->gbx_profile)
 		gbx_profile_users++;
 	file->private_data = ctx;
+	retrode3_cart_users++;
 
 	return ret;
 }
@@ -2421,6 +2422,7 @@ static int retrode3_release(struct inode *inode, struct file *file)
 
 	if (ctx->gbx_profile)
 		gbx_profile_users--;
+	retrode3_cart_users--;
 	put_device(&slot->dev);
 	kfree(ctx);
 
@@ -2606,6 +2608,7 @@ static int retrode3_scoped_release(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations slot_fops = {
+	.owner		= THIS_MODULE,
 	.llseek		= retrode3_lseek,
 	.read		= retrode3_scoped_read,
 	.write		= retrode3_scoped_write,
@@ -2721,6 +2724,7 @@ static void retrode3_update_cd(struct retrode3_slot *slot)
 
 	if (cd_state != slot-> cd_state) {
 		char *envp[3];
+		char slot_env[64], sense_env[32];
 		char buf[20];
 		int len;
 
@@ -2728,6 +2732,7 @@ static void retrode3_update_cd(struct retrode3_slot *slot)
 
 		slot->cd_state = cd_state;
 		atomic_inc(&slot->cd_epoch);
+		slot->bus->controller_quiet_until = jiffies + msecs_to_jiffies(150);
 
 		led_trigger_event(slot->status_led_trigger,
 				  cd_state ? LED_FULL : LED_OFF);
@@ -2741,13 +2746,15 @@ static void retrode3_update_cd(struct retrode3_slot *slot)
 			set_slot_power_mV(slot, 3300);
 		}
 
-		envp[0] = kasprintf(GFP_KERNEL, "SLOT=%s", dev_name(&slot->dev));
+		snprintf(slot_env, sizeof(slot_env), "SLOT=%s", dev_name(&slot->dev));
+		envp[0] = slot_env;
 		len = sense_show(&slot->dev, NULL, buf);
 		if (len < 0)
 			return;
 		if (buf[len - 1] == '\n')
 			buf[len - 1] = 0;	// strip off \n
-		envp[1] = kasprintf(GFP_KERNEL, "SENSE=%s", buf);
+		snprintf(sense_env, sizeof(sense_env), "SENSE=%s", buf);
+		envp[1] = sense_env;
 		envp[2] = NULL;
 // printk("%s: %s %s\n", __func__, envp[0], envp[1]);
 		// check with: udevadm monitor --environment
@@ -2771,7 +2778,12 @@ static void retrode3_cd_work(struct work_struct *work)
 {
 	struct retrode3_slot *slot = container_of(work, struct retrode3_slot, work.work);
 
-	retrode3_update_cd(slot);
+	/* Serialize power/latch changes against actual GPIO transactions. */
+	if (mutex_trylock(&gbx_profile_lock)) {
+		if (!mutex_is_locked(&slot->bus->select_lock))
+			retrode3_update_cd(slot);
+		mutex_unlock(&gbx_profile_lock);
+	}
 
 	schedule_delayed_work(&slot->work,
 			msecs_to_jiffies(50));	// start next check

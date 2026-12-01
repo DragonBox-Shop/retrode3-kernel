@@ -54,6 +54,7 @@ struct retrode3_bus {
 	struct gpio_desc *phi2;		// phi2-gpio
 	struct retrode3_slot *slots[4];
 	struct mutex select_lock;	// used by select_slot
+	unsigned long controller_quiet_until; /* hotplug settling, profile lock */
 	uint32_t current_addr;
 	bool gbx_active; /* GBx directions installed; restore before native access */
 	struct clk *clks[NUM_CLOCKS];

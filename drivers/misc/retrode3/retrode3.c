@@ -64,6 +64,11 @@ MODULE_PARM_DESC(sms_mapper_write_test,
  */
 static bool gbx_md_test;
 static DEFINE_MUTEX(gbx_profile_lock);
+/* Whole-operation quiet reservations and direct cartridge file lifetimes.
+ * Both counters are protected by gbx_profile_lock.
+ */
+static unsigned int retrode3_session_users;
+static unsigned int retrode3_cart_users;
 static struct retrode3_bus *gbx_profile_bus;
 static unsigned int gbx_profile_users;
 static int retrode3_gbx_param_set(const char *val, const struct kernel_param *kp);
@@ -595,6 +600,46 @@ static unsigned long get_frequency(struct retrode3_bus *bus, int channel)
 
 #include "retrode3_cart.c"
 #include "retrode3_controller.c"
+
+/* Quiet reservation only; the CLI still owns its interprocess flock.
+ * Closing the fd, including on process death, releases the reservation.
+ */
+static int retrode3_session_open(struct inode *inode, struct file *file)
+{
+	int ret;
+
+	mutex_lock(&gbx_profile_lock);
+	if (!gbx_profile_bus)
+		ret = -ENODEV;
+	else {
+		ret = nonseekable_open(inode, file);
+		if (!ret)
+			retrode3_session_users++;
+	}
+	mutex_unlock(&gbx_profile_lock);
+	return ret;
+}
+
+static int retrode3_session_release(struct inode *inode, struct file *file)
+{
+	mutex_lock(&gbx_profile_lock);
+	retrode3_session_users--;
+	mutex_unlock(&gbx_profile_lock);
+	return 0;
+}
+
+static const struct file_operations retrode3_session_fops = {
+	.owner = THIS_MODULE,
+	.open = retrode3_session_open,
+	.release = retrode3_session_release,
+};
+
+static struct miscdevice retrode3_session_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "retrode3-bus-session",
+	.fops = &retrode3_session_fops,
+	.mode = 0600,
+};
 
 /* Called with the profile mutex held; no file or raw GPIO operation can
  * start during the transition. The ordinary select mutex also excludes
@@ -1479,10 +1524,16 @@ static int __init retrode3_module_init(void)
 	if (ret < 0)
 		goto err_destroy_class;
 
+	ret = misc_register(&retrode3_session_device);
+	if (ret < 0)
+		goto err_unregister_driver;
+
 	pr_info("retrode3 driver registered with major %d\n", MAJOR(retrode3_first));
 
 	return ret;
 
+err_unregister_driver:
+	platform_driver_unregister(&retrode3_driver);
 err_destroy_class:
 	class_destroy(retrode3_class);
 err_unregister_chrdev:
@@ -1493,6 +1544,7 @@ err_unregister_chrdev:
 
 static void __exit retrode3_module_exit(void)
 {
+	misc_deregister(&retrode3_session_device);
 	/* The platform .remove callback still needs the class and the IDA. */
 	platform_driver_unregister(&retrode3_driver);
 	class_destroy(retrode3_class);

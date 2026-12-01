@@ -45,9 +45,25 @@ static void retrode3_polling_work(struct work_struct *work)
 #endif
 	if (!mutex_trylock(&gbx_profile_lock))
 		goto reschedule;
-	if (gbx_md_test || slot->bus->gbx_active ||
+	if (retrode3_session_users || retrode3_cart_users ||
+	    gbx_md_test || slot->bus->gbx_active ||
+	    READ_ONCE(legacy_bridge_hiz_test) ||
+	    READ_ONCE(sms_mapper_write_test) ||
 	    mutex_is_locked(&slot->bus->select_lock))
 		goto unlock;
+	/* A contact transition may precede the 50 ms detect worker. */
+	for (i = 0; i < ARRAY_SIZE(slot->bus->slots); i++) {
+		struct retrode3_slot *cart = slot->bus->slots[i];
+
+		if (cart && !cart->is_controller &&
+		    gpiod_get_value(cart->cd) != cart->cd_state)
+			goto unlock;
+	}
+	if (slot->bus->controller_quiet_until) {
+		if (time_before(jiffies, slot->bus->controller_quiet_until))
+			goto unlock;
+		slot->bus->controller_quiet_until = 0;
+	}
 	snes_present = retrode3_snes_present(slot->bus);
 	/* A/B retention test proved that enabling polling with SNES inserted
 	 * can corrupt saves. Default to the hardware-tested safe behavior.
@@ -149,10 +165,13 @@ static void retrode3_polling_work(struct work_struct *work)
 
 		if (!c->state_valid || (changes & BIT_ULL(56))) { // first event after boot or controller has been (un)plugged
 			char *envp[4];
+			char slot_env[64], channel_env[24];
 
-			envp[0] = kasprintf(GFP_KERNEL, "SLOT=%s", dev_name(&slot->dev));
-			envp[1] = kasprintf(GFP_KERNEL, "CHANNEL=%d", i);
-			envp[2] = kasprintf(GFP_KERNEL, "STATE=%s", (state & BIT_ULL(56))?"disconnected":"connected");
+			snprintf(slot_env, sizeof(slot_env), "SLOT=%s", dev_name(&slot->dev));
+			snprintf(channel_env, sizeof(channel_env), "CHANNEL=%d", i);
+			envp[0] = slot_env;
+			envp[1] = channel_env;
+			envp[2] = (state & BIT_ULL(56)) ? "STATE=disconnected" : "STATE=connected";
 			envp[3] = NULL;
 // printk("%s: %s %s %s\n", __func__, envp[0], envp[1], envp[2]);
 			// check with: udevadm monitor --environment
