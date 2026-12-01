@@ -698,18 +698,43 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 	if (mode == MD_SRAM_WRITE)
 		return -EOPNOTSUPP;
 	if (snes_save) {
+		struct retrode3_bus *bus = slot->bus;
+		unsigned int d;
+
 		if (!is_snes || slot->bus_width != 8 || slot->addr_width != 18 ||
 		    !retrode3_snes_save_range(mode, addr, count))
 			return -EINVAL;
 		if (!count)
 			return 0;
+		if (!bus->datas || bus->datas->ndescs != 16 ||
+		    !bus->we || bus->we->ndescs != 2 ||
+		    IS_ERR_OR_NULL(bus->oe) || IS_ERR_OR_NULL(bus->time) ||
+		    IS_ERR_OR_NULL(slot->ce) ||
+		    !gpiod_is_active_low(bus->time) ||
+		    !gpiod_is_active_low(bus->we->desc[0]) ||
+		    !gpiod_is_active_low(bus->we->desc[1]) ||
+		    !gpiod_is_active_low(slot->ce))
+			return -EOPNOTSUPP;
+		/* Do not high-Z the CE of a detected second cartridge.
+		 * Leave the already accepted ROM path unchanged.
+		 */
+		if (legacy_bridge_hiz_test) {
+			struct retrode3_slot *md = legacy_bridge_md_slot(bus);
+
+			if (!md || IS_ERR_OR_NULL(md->cd))
+				return -ENODEV;
+			err = gpiod_get_value(md->cd);
+			if (err)
+				return err < 0 ? err : -EBUSY;
+		}
 		err = set_bus_bit(slot->bus->oe, 1);
 		if (!err) err = gpiod_set_value(slot->bus->we->desc[0], 0);
 		if (!err) err = gpiod_set_value(slot->bus->we->desc[1], 0);
 		if (!err) err = gpiod_set_value(slot->bus->time, 0);
+		for (d = 0; !err && d < bus->datas->ndescs; ++d)
+			err = gpiod_direction_input(bus->datas->desc[d]);
 		if (err)
 			return err;
-		end_drive_word(slot->bus);
 	}
 
 	/* Never present banked save bytes as a normal ROM dump. */
