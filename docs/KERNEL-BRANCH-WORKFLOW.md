@@ -28,6 +28,10 @@ kernel/DTB/.ko builds needlessly complicated.
 
 ## Branch roles
 
+Ordinary driver changes and hardware experiments go directly to `develop`.
+Version-upgrade integration is a separate, explicitly coordinated task.
+See [current hardware handoff](RETRODE3-HARDWARE-HANDOFF.md).
+
 | Branch | Purpose | Automatic updates |
 | --- | --- | --- |
 | `tracking/letux-current` | Small source-SHA history of Nikolaus' `letux-current` tip | Nightly SHA commit only |
@@ -35,7 +39,7 @@ kernel/DTB/.ko builds needlessly complicated.
 | `develop` | Reviewed Retrode3 driver, DTS and config development | Never |
 | `master` | Hardware-tested release source, immutable until approval | Never |
 | `integration/*` | Temporary kernel-version upgrades/rebases for testing | Never |
-| `feature/*` | Small isolated changes and their tests | Never |
+| `feature/*` | Historical refs; no new branches for ordinary driver experiments | Never |
 | `archive/*` | Read-only preserved historical tips if needed | Never |
 
 `tracking/letux-current` contains `.github/letux-current.sha`: the last
