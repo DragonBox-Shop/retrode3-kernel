@@ -586,6 +586,29 @@ out:
 	return 1;
 }
 
+/* Standard SNES SRAM windows only. HiROM SRAM requires /CS high,
+ * unlike ordinary ROM reads. Keep every other slot isolated.
+ */
+static bool retrode3_snes_save_mode(u32 mode)
+{
+	return mode == SNES_SRAM_LO || mode == SNES_SRAM_HI;
+}
+
+static bool retrode3_snes_save_range(u32 mode, u32 addr, size_t count)
+{
+	u32 bank = addr >> 16;
+	u32 offset = addr & 0xffff;
+
+	if (mode == SNES_SRAM_LO)
+		return bank >= 0x70 && bank <= 0x77 &&
+		       offset < 0x8000 && count <= 0x8000 - offset;
+	if (mode == SNES_SRAM_HI)
+		return bank >= 0x30 && bank <= 0x3f &&
+		       offset >= 0x6000 && offset < 0x8000 &&
+		       count <= 0x8000 - offset;
+	return false;
+}
+
 static ssize_t retrode3_read(struct file *file, char __user *buf,
 			size_t count, loff_t *ppos)
 {
@@ -621,6 +644,7 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 		 (mode == NES_CHR && addr < 0x2000u &&
 		  count <= 0x2000u - addr));
 	bool oe_held = false;
+	bool snes_save = retrode3_snes_save_mode(mode);
 	bool plain_nes = retrode3_is_nes_slot(slot) &&
 		(mode == NES_PRG || mode == NES_CHR);
 
@@ -673,6 +697,20 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 
 	if (mode == MD_SRAM_WRITE)
 		return -EOPNOTSUPP;
+	if (snes_save) {
+		if (!is_snes || slot->bus_width != 8 || slot->addr_width != 18 ||
+		    !retrode3_snes_save_range(mode, addr, count))
+			return -EINVAL;
+		if (!count)
+			return 0;
+		err = set_bus_bit(slot->bus->oe, 1);
+		if (!err) err = gpiod_set_value(slot->bus->we->desc[0], 0);
+		if (!err) err = gpiod_set_value(slot->bus->we->desc[1], 0);
+		if (!err) err = gpiod_set_value(slot->bus->time, 0);
+		if (err)
+			return err;
+		end_drive_word(slot->bus);
+	}
 
 	/* Never present banked save bytes as a normal ROM dump. */
 	if (is_md && READ_ONCE(slot->sram_mode) && mode != MD_P10)
@@ -752,6 +790,12 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			if (err < 0)
 				goto failed;
 			bridge_md_ce = md->ce;
+		}
+		if (mode == SNES_SRAM_HI) {
+			/* Keep the selection mutex held, but /CS physically high. */
+			err = gpiod_set_value(slot->ce, 0);
+			if (err)
+				goto failed;
 		}
 	}
 
@@ -902,6 +946,13 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			}
 			else { // 8 bit bus SNES or NES
 				switch (mode) {
+					case SNES_SRAM_LO:
+					case SNES_SRAM_HI:
+						err = retrode3_cart_check_present(ctx);
+						if (!err) err = _set_address(mode, slot, addr);
+						if (err < 0) goto failed;
+						byte = err = read_half(slot->bus, 1);
+						break;
 					case MD_ROM:
 						err = retrode3_set_rom_address(slot->bus, addr, bulk_address);
 						if (err < 0)
@@ -1659,6 +1710,8 @@ static ssize_t retrode3_write(struct file *file, const char __user *buf,
 	if (legacy_bridge_hiz_test)
 		return -EOPNOTSUPP;
 
+	if (retrode3_snes_save_mode(mode))
+		return -EOPNOTSUPP; /* read-only until SNES write bus audit */
 	if (mode == MD_SRAM_WRITE)
 		return retrode3_md_sram_write(ctx, buf, count, ppos, addr);
 
@@ -2251,7 +2304,8 @@ static ssize_t retrode3_scoped_read(struct file *file, char __user *buf,
 	{
 		struct retrode3_file_context *ctx = file->private_data;
 		bool check = retrode3_is_nes_slot(ctx->slot) ||
-			     retrode3_md_save_access(ctx, *ppos);
+			     retrode3_md_save_access(ctx, *ppos) ||
+			     retrode3_snes_save_mode(*ppos >> 24);
 		int present = check ? retrode3_cart_check_present(ctx) : 0;
 
 		ret = present ? present : retrode3_read(file, buf, count, ppos);
@@ -2280,7 +2334,8 @@ static ssize_t retrode3_scoped_write(struct file *file, const char __user *buf,
 	{
 		struct retrode3_file_context *ctx = file->private_data;
 		bool check = retrode3_is_nes_slot(ctx->slot) ||
-			     retrode3_md_save_access(ctx, *ppos);
+			     retrode3_md_save_access(ctx, *ppos) ||
+			     retrode3_snes_save_mode(*ppos >> 24);
 		int present = check ? retrode3_cart_check_present(ctx) : 0;
 
 		ret = present ? present : retrode3_write(file, buf, count, ppos);

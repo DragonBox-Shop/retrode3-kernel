@@ -53,6 +53,8 @@
 
 #define SNES_REGULAR	MODE_SIMPLE_BUS
 #define SNES_HIROM	9
+#define SNES_SRAM_LO	30	// standard SRAM, /CS asserted
+#define SNES_SRAM_HI	31	// standard SRAM, /CS inactive
 
 // for NES address mapping: https://www.nesdev.org/wiki/CPU_memory_map
 
