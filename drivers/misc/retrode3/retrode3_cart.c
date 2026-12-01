@@ -653,6 +653,29 @@ static int retrode3_snes_read_idle(struct retrode3_slot *slot)
 	return err;
 }
 
+/* Sample the actual SoC GPIO levels at the SRAM read boundary.
+ * This is a diagnostic guard, not a proof of cartridge-side electrical
+ * levels or absence of brief glitches. Both write strobes must stay high.
+ */
+static int retrode3_snes_save_check_levels(struct retrode3_slot *slot,
+					  u32 mode, u32 addr, bool reading)
+{
+	struct retrode3_bus *bus = slot->bus;
+	int rd = gpiod_get_raw_value(bus->oe);
+	int wr0 = gpiod_get_raw_value(bus->we->desc[0]);
+	int wr8 = gpiod_get_raw_value(bus->we->desc[1]);
+	int ce = gpiod_get_raw_value(slot->ce);
+	int time = gpiod_get_raw_value(bus->time);
+
+	if (rd == !reading && wr0 == 1 && wr8 == 1 && time == 1 &&
+	    ce == (mode == SNES_SRAM_HI))
+		return 0;
+	dev_err_ratelimited(&slot->dev,
+		"SNES SRAM unsafe GPIO levels mode=%u addr=%06x reading=%u RD=%d WR0=%d WR8=%d CS=%d TIME=%d\n",
+		mode, addr, (unsigned int)reading, rd, wr0, wr8, ce, time);
+	return -EIO;
+}
+
 static int retrode3_snes_read_finish(struct retrode3_slot *slot)
 {
 	int err, ret;
@@ -1048,15 +1071,20 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 						err = retrode3_cart_check_present(ctx);
 						if (!err) err = _set_address(mode, slot, addr);
 						if (err < 0) goto failed;
+						err = retrode3_snes_save_check_levels(slot, mode, addr, false);
+						if (err) goto failed;
 						err = set_bus_bit(slot->bus->oe, 0);
 						if (err) goto failed;
 						udelay(1);
-						sample = get_half(slot->bus, 1);
+						err = retrode3_snes_save_check_levels(slot, mode, addr, true);
+						sample = err ? err : get_half(slot->bus, 1);
 						idle = set_bus_bit(slot->bus->oe, 1);
 						if (sample < 0 || idle) {
 							err = sample < 0 ? sample : idle;
 							goto failed;
 						}
+						err = retrode3_snes_save_check_levels(slot, mode, addr, false);
+						if (err) goto failed;
 						byte = sample;
 						err = 0;
 						break;
