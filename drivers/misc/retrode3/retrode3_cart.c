@@ -609,6 +609,85 @@ static bool retrode3_snes_save_range(u32 mode, u32 addr, size_t count)
 	return false;
 }
 
+/* A HiROM SRAM can respond with /CS inactive. Never leave a save
+ * address on the shared bus for the next controller/slot transaction.
+ * $00:8000 is outside the standard LoROM and HiROM SRAM windows.
+ */
+static int retrode3_snes_read_idle(struct retrode3_slot *slot)
+{
+	struct retrode3_bus *bus = slot->bus;
+	struct gpio_desc *controls[4];
+	unsigned int d;
+	int err = 0, ret;
+
+	if (!bus->datas || bus->datas->ndescs != 16 ||
+	    !bus->we || bus->we->ndescs != 2)
+		return -EOPNOTSUPP;
+	controls[0] = bus->oe;
+	controls[1] = bus->we->desc[0];
+	controls[2] = bus->we->desc[1];
+	controls[3] = bus->time;
+	for (d = 0; d < ARRAY_SIZE(controls); ++d) {
+		if (IS_ERR_OR_NULL(controls[d]) ||
+		    !gpiod_is_active_low(controls[d]))
+			return -EOPNOTSUPP;
+	}
+	/* Force /RD, both /WR and /TIME high, not merely a cached value. */
+	for (d = 0; d < ARRAY_SIZE(controls); ++d) {
+		ret = gpiod_direction_output(controls[d], 0);
+		if (!err && ret)
+			err = ret;
+	}
+	for (d = 0; d < ARRAY_SIZE(controls); ++d) {
+		ret = gpiod_get_value(controls[d]);
+		if (!err && ret)
+			err = ret < 0 ? ret : -EIO;
+	}
+	for (d = 0; d < bus->datas->ndescs; ++d) {
+		ret = gpiod_direction_input(bus->datas->desc[d]);
+		if (!err && ret)
+			err = ret;
+	}
+	if (err)
+		dev_err_ratelimited(&slot->dev, "SNES read idle GPIO check failed: %d\n", err);
+	return err;
+}
+
+static int retrode3_snes_read_finish(struct retrode3_slot *slot)
+{
+	int err, ret;
+
+	err = retrode3_snes_read_idle(slot);
+	/* Release CE before parking. gbx_profile_lock still excludes all
+	 * controller, raw sysfs and other cartridge transactions. */
+	select_slot(slot->bus, NULL);
+	if (!err) {
+		ret = set_address(slot->bus, 0x008000);
+		if (ret)
+			err = ret;
+	}
+	return err;
+}
+
+/* Temporary diagnostic isolation after reported SNES save corruption.
+ * Polling is skipped with any SNES cart present, not just during a dump.
+ * CD failure is treated conservatively. Do not use valuable saves until
+ * hardware /WR and power retention have been checked.
+ */
+static bool retrode3_snes_present(struct retrode3_bus *bus)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bus->slots); ++i) {
+		struct retrode3_slot *slot = bus->slots[i];
+
+		if (slot && of_device_is_compatible(slot->dev.of_node,
+				"openpandora,retrode3-slot-snes"))
+			return gpiod_get_value(slot->cd) != 0;
+	}
+	return false;
+}
+
 static ssize_t retrode3_read(struct file *file, char __user *buf,
 			size_t count, loff_t *ppos)
 {
@@ -697,27 +776,19 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 
 	if (mode == MD_SRAM_WRITE)
 		return -EOPNOTSUPP;
-	if (snes_save) {
+	if (snes_save && (!is_snes || slot->bus_width != 8 ||
+	    slot->addr_width != 18 ||
+	    !retrode3_snes_save_range(mode, addr, count)))
+		return -EINVAL;
+	if (is_snes) {
 		struct retrode3_bus *bus = slot->bus;
-		unsigned int d;
 
-		if (!is_snes || slot->bus_width != 8 || slot->addr_width != 18 ||
-		    !retrode3_snes_save_range(mode, addr, count))
-			return -EINVAL;
 		if (!count)
 			return 0;
-		if (!bus->datas || bus->datas->ndescs != 16 ||
-		    !bus->we || bus->we->ndescs != 2 ||
-		    IS_ERR_OR_NULL(bus->oe) || IS_ERR_OR_NULL(bus->time) ||
-		    IS_ERR_OR_NULL(slot->ce) ||
-		    !gpiod_is_active_low(bus->time) ||
-		    !gpiod_is_active_low(bus->we->desc[0]) ||
-		    !gpiod_is_active_low(bus->we->desc[1]) ||
-		    !gpiod_is_active_low(slot->ce))
+		if (IS_ERR_OR_NULL(slot->ce) || !gpiod_is_active_low(slot->ce))
 			return -EOPNOTSUPP;
-		/* Do not high-Z the CE of a detected second cartridge.
-		 * Leave the already accepted ROM path unchanged.
-		 */
+		/* A populated MD connector must never be treated as an empty
+		 * passive adapter, especially while doing SRAM accesses. */
 		if (legacy_bridge_hiz_test) {
 			struct retrode3_slot *md = legacy_bridge_md_slot(bus);
 
@@ -727,12 +798,13 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			if (err)
 				return err < 0 ? err : -EBUSY;
 		}
-		err = set_bus_bit(slot->bus->oe, 1);
-		if (!err) err = gpiod_set_value(slot->bus->we->desc[0], 0);
-		if (!err) err = gpiod_set_value(slot->bus->we->desc[1], 0);
-		if (!err) err = gpiod_set_value(slot->bus->time, 0);
-		for (d = 0; !err && d < bus->datas->ndescs; ++d)
-			err = gpiod_direction_input(bus->datas->desc[d]);
+		err = retrode3_snes_read_idle(slot);
+		if (err)
+			return err;
+		/* No cartridge select until address and inactive strobes
+		 * have been established, including during header probes. */
+		select_slot(bus, NULL);
+		err = _set_address(mode, slot, addr);
 		if (err)
 			return err;
 	}
@@ -798,7 +870,11 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			}
 		}
 	} else if (slot->bus_width != 16 || !slot->fram_mode) {
-		select_slot(slot->bus, slot);	// legacy slot activation
+		if (mode == SNES_SRAM_HI)
+			/* /CS must stay high for the entire HiROM RAM read. */
+			mutex_lock(&slot->bus->select_lock);
+		else
+			select_slot(slot->bus, slot);
 		if (legacy_bridge_hiz_test && is_snes && count) {
 			struct retrode3_slot *md = legacy_bridge_md_slot(slot->bus);
 
@@ -815,12 +891,6 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			if (err < 0)
 				goto failed;
 			bridge_md_ce = md->ce;
-		}
-		if (mode == SNES_SRAM_HI) {
-			/* Keep the selection mutex held, but /CS physically high. */
-			err = gpiod_set_value(slot->ce, 0);
-			if (err)
-				goto failed;
 		}
 	}
 
@@ -972,12 +1042,25 @@ static ssize_t retrode3_read(struct file *file, char __user *buf,
 			else { // 8 bit bus SNES or NES
 				switch (mode) {
 					case SNES_SRAM_LO:
-					case SNES_SRAM_HI:
+					case SNES_SRAM_HI: {
+						int sample, idle;
+
 						err = retrode3_cart_check_present(ctx);
 						if (!err) err = _set_address(mode, slot, addr);
 						if (err < 0) goto failed;
-						byte = err = read_half(slot->bus, 1);
+						err = set_bus_bit(slot->bus->oe, 0);
+						if (err) goto failed;
+						udelay(1);
+						sample = get_half(slot->bus, 1);
+						idle = set_bus_bit(slot->bus->oe, 1);
+						if (sample < 0 || idle) {
+							err = sample < 0 ? sample : idle;
+							goto failed;
+						}
+						byte = sample;
+						err = 0;
 						break;
+					}
 					case MD_ROM:
 						err = retrode3_set_rom_address(slot->bus, addr, bulk_address);
 						if (err < 0)
@@ -1162,11 +1245,20 @@ static unsigned char read_prg_byte(unsigned int address) {
 		if (restore < 0) {
 			dev_err(&slot->dev,
 				"bridge test: MD CE restore failed: %d\n", restore);
-			select_slot(slot->bus, NULL);
+			if (is_snes)
+				retrode3_snes_read_finish(slot);
+			else
+				select_slot(slot->bus, NULL);
 			return restore;
 		}
 	}
-	select_slot(slot->bus, NULL);
+	if (is_snes) {
+		err = retrode3_snes_read_finish(slot);
+		if (err)
+			return err;
+	} else {
+		select_slot(slot->bus, NULL);
+	}
 
 	return read;
 
@@ -1184,9 +1276,12 @@ failed:
 			dev_err(&slot->dev,
 				"bridge test: MD CE restore failed: %d\n", restore);
 	}
-	select_slot(slot->bus, NULL);
+	if (is_snes)
+		retrode3_snes_read_finish(slot);
+	else
+		select_slot(slot->bus, NULL);
 
-	return plain_nes ? err : (read ? read : err);
+	return (plain_nes || is_snes) ? err : (read ? read : err);
 }
 
 /*
@@ -2329,6 +2424,8 @@ static ssize_t retrode3_scoped_read(struct file *file, char __user *buf,
 	{
 		struct retrode3_file_context *ctx = file->private_data;
 		bool check = retrode3_is_nes_slot(ctx->slot) ||
+			     of_device_is_compatible(ctx->slot->dev.of_node,
+					"openpandora,retrode3-slot-snes") ||
 			     retrode3_md_save_access(ctx, *ppos) ||
 			     retrode3_snes_save_mode(*ppos >> 24);
 		int present = check ? retrode3_cart_check_present(ctx) : 0;
@@ -2359,6 +2456,8 @@ static ssize_t retrode3_scoped_write(struct file *file, const char __user *buf,
 	{
 		struct retrode3_file_context *ctx = file->private_data;
 		bool check = retrode3_is_nes_slot(ctx->slot) ||
+			     of_device_is_compatible(ctx->slot->dev.of_node,
+					"openpandora,retrode3-slot-snes") ||
 			     retrode3_md_save_access(ctx, *ppos) ||
 			     retrode3_snes_save_mode(*ppos >> 24);
 		int present = check ? retrode3_cart_check_present(ctx) : 0;
@@ -2530,7 +2629,7 @@ int retrode3_probe_slot(struct retrode3_slot *slot, struct device_node *child)
 		goto err_put_device;
 	dev->of_node = child;
 
-	slot->ce = devm_gpiod_get(dev, "ce", GPIOD_OUT_HIGH);
+	slot->ce = devm_gpiod_get(dev, "ce", GPIOD_OUT_LOW);
 	if (IS_ERR(slot->ce)) {
 		ret = PTR_ERR(slot->ce);
 		goto err_put_device;

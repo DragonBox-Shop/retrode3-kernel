@@ -45,6 +45,7 @@ static void retrode3_polling_work(struct work_struct *work)
 	if (!mutex_trylock(&gbx_profile_lock))
 		goto reschedule;
 	if (gbx_md_test || slot->bus->gbx_active ||
+	    retrode3_snes_present(slot->bus) ||
 	    mutex_is_locked(&slot->bus->select_lock))
 		goto unlock;
 	select_slot(slot->bus, slot);
@@ -205,7 +206,7 @@ int retrode3_probe_controller(struct retrode3_slot *slot, struct device_node*chi
 	if (ret)
 		goto err_put_device;
 
-	slot->ce = devm_gpiod_get(dev, "ce", GPIOD_OUT_HIGH);	// active LOW is XORed with DT definition
+	slot->ce = devm_gpiod_get(dev, "ce", GPIOD_OUT_LOW);	// active LOW is XORed with DT definition
 	if (IS_ERR(slot->ce)) {
 		ret = PTR_ERR(slot->ce);
 		goto err_unregister;

@@ -709,13 +709,16 @@ static int retrode3_probe(struct platform_device *pdev)
 	retrode3_probe_bulk_rom_reader(&pdev->dev, bus);
 	retrode3_probe_bulk_rom_address(&pdev->dev, bus);
 
-	bus->oe = devm_gpiod_get(&pdev->dev, "oe", GPIOD_OUT_HIGH);	// active LOW is XORed with DT definition
+	/* GPIO descriptor values are logical: request inactive from the first
+	 * direction change. OUT_HIGH would briefly assert active-low strobes.
+	 */
+	bus->oe = devm_gpiod_get(&pdev->dev, "oe", GPIOD_OUT_LOW);	// active LOW is XORed with DT definition
 // printk("%s: oe=%px\n", __func__, bus->oe);
 	if (IS_ERR(bus->oe))
 		return PTR_ERR(bus->oe);
 	gpiod_set_value(bus->oe, 0);	// turn inactive
 
-	bus->we = devm_gpiod_get_array(&pdev->dev, "we", GPIOD_OUT_HIGH);	// active LOW is XORed with DT definition
+	bus->we = devm_gpiod_get_array(&pdev->dev, "we", GPIOD_OUT_LOW);	// active LOW is XORed with DT definition
 // printk("%s: we=%px\n", __func__, bus->we);
 	if (IS_ERR(bus->we))
 		return PTR_ERR(bus->we);
@@ -727,18 +730,18 @@ static int retrode3_probe(struct platform_device *pdev)
 	gpiod_set_value(bus->we->desc[0], 0);	// make both inactive
 	gpiod_set_value(bus->we->desc[1], 0);
 
-	bus->time = devm_gpiod_get(&pdev->dev, "time", GPIOD_OUT_HIGH);	// active LOW is XORed with DT definition
+	bus->time = devm_gpiod_get(&pdev->dev, "time", GPIOD_OUT_LOW);	// active LOW is XORed with DT definition
 // printk("%s: time=%px\n", __func__, bus->time);
 	if (IS_ERR(bus->time))
 		return PTR_ERR(bus->time);
 	gpiod_set_value(bus->time, 0);	// make inactive
 
-	bus->phi2 = devm_gpiod_get(&pdev->dev, "phi2", GPIOD_OUT_HIGH);
+	bus->phi2 = devm_gpiod_get(&pdev->dev, "phi2", GPIOD_OUT_LOW);
 printk("%s: time=%px\n", __func__, bus->phi2);
 	if (!IS_ERR(bus->phi2))
 		gpiod_set_value(bus->phi2, 0);	// make inactive
 
-	bus->reset = devm_gpiod_get(&pdev->dev, "reset", GPIOD_OUT_HIGH);	// active LOW is XORed with DT definition
+	bus->reset = devm_gpiod_get(&pdev->dev, "reset", GPIOD_OUT_LOW);	// active LOW is XORed with DT definition
 // printk("%s: reset=%px\n", __func__, bus->reset);
 	if (IS_ERR(bus->reset))
 		return PTR_ERR(bus->reset);
